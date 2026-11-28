@@ -5,6 +5,7 @@ import {
   Database,
   LayoutDashboard,
   Package,
+  Sparkles,
   Zap,
   CheckCircle2,
   AlertCircle,
@@ -30,10 +31,11 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'ダッシュボード', mobileLabel: 'ホーム', icon: LayoutDashboard },
   { id: 'deals', label: '案件管理（親）', mobileLabel: '案件', icon: Briefcase },
-  { id: 'quick-entry', label: '現場クイック入力', mobileLabel: '30秒登録', icon: Zap },
+  { id: 'quick-entry', label: '現場クイック入力', mobileLabel: '30秒', icon: Zap },
   { id: 'appraisal', label: '査定ツール', mobileLabel: '査定', icon: Calculator },
+  { id: 'sasage-studio', label: 'AIささげ・出品', mobileLabel: '出品AI', icon: Sparkles },
   { id: 'inventory', label: '出口・在庫ボード', mobileLabel: '在庫', icon: Package },
-  { id: 'sales-master', label: '売上・マスタ設定', mobileLabel: '売上設定', icon: Database },
+  { id: 'sales-master', label: '売上・マスタ設定', mobileLabel: '設定', icon: Database },
 ];
 
 export function AppShell({ activeTab, onSelectTab, children }: AppShellProps) {
@@ -133,7 +135,7 @@ export function AppShell({ activeTab, onSelectTab, children }: AppShellProps) {
 
       {/* スマホ用 下部固定タブバー */}
       <nav
-        className="pb-safe fixed inset-x-0 bottom-0 z-30 grid grid-cols-6 border-t border-slate-200 bg-white md:hidden"
+        className="pb-safe fixed inset-x-0 bottom-0 z-30 grid grid-cols-7 border-t border-slate-200 bg-white md:hidden"
         aria-label="モバイルナビゲーション"
       >
         {NAV_ITEMS.map((item) => {

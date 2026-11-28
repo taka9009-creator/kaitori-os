@@ -1,14 +1,18 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { kaitoriRepository } from '../repositories';
-import type {
-  Customer,
-  Deal,
-  FloorPriceItem,
-  Item,
-  KaitoriDataset,
-  MarketingCost,
-  Sale,
+import {
+  DEFAULT_APP_SETTINGS,
+  DEFAULT_SHIPPING_RATES,
+  type AppSettings,
+  type Customer,
+  type Deal,
+  type FloorPriceItem,
+  type Item,
+  type KaitoriDataset,
+  type MarketingCost,
+  type Sale,
 } from '../types/domain';
+import { todayISO } from '../utils/format';
 
 export interface ToastMessage {
   id: number;
@@ -23,6 +27,7 @@ interface AppDataContextValue {
   sales: Sale[];
   floorPrices: FloorPriceItem[];
   marketingCosts: MarketingCost[];
+  settings: AppSettings;
   isLoading: boolean;
   toast: ToastMessage | null;
   dismissToast: () => void;
@@ -52,6 +57,8 @@ interface AppDataContextValue {
   saveMarketingCostsBulk: (costs: MarketingCost[], silent?: boolean) => Promise<MarketingCost[]>;
   deleteMarketingCost: (id: string) => Promise<void>;
 
+  saveSettings: (settings: AppSettings, silent?: boolean) => Promise<AppSettings>;
+
   resetToSeed: () => Promise<void>;
   clearAllData: () => Promise<void>;
   exportBackupJson: () => Promise<string>;
@@ -61,7 +68,7 @@ interface AppDataContextValue {
 const AppDataContext = createContext<AppDataContextValue | null>(null);
 
 const EMPTY_DATASET: KaitoriDataset = {
-  version: 3,
+  version: 4,
   exportedAt: '',
   customers: [],
   deals: [],
@@ -69,7 +76,22 @@ const EMPTY_DATASET: KaitoriDataset = {
   sales: [],
   floorPrices: [],
   marketingCosts: [],
+  settings: {
+    ...DEFAULT_APP_SETTINGS,
+    assignees: [...DEFAULT_APP_SETTINGS.assignees],
+    shippingRates: { ...DEFAULT_SHIPPING_RATES },
+  },
 };
+
+function normalizeItemForSave(item: Item): Item {
+  if (item.status === '出品中' && !item.listedDate) {
+    return {
+      ...item,
+      listedDate: todayISO(),
+    };
+  }
+  return item;
+}
 
 export function AppDataProvider({ children }: { children: React.ReactNode }) {
   const [dataset, setDataset] = useState<KaitoriDataset>(EMPTY_DATASET);
@@ -192,7 +214,8 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
 
   const saveItem = useCallback(
     async (item: Item, silent = false) => {
-      const saved = await kaitoriRepository.saveItem(item);
+      const normalized = normalizeItemForSave(item);
+      const saved = await kaitoriRepository.saveItem(normalized);
       await reload();
       if (!silent) notify('success', `商品「${item.name}」を更新しました`);
       return saved;
@@ -202,7 +225,8 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
 
   const saveItemsBulk = useCallback(
     async (itemsToSave: Item[], silent = false) => {
-      const saved = await kaitoriRepository.saveItemsBulk(itemsToSave);
+      const normalized = itemsToSave.map(normalizeItemForSave);
+      const saved = await kaitoriRepository.saveItemsBulk(normalized);
       await reload();
       if (!silent) notify('success', `${itemsToSave.length}件の商品を登録しました`);
       return saved;
@@ -311,6 +335,16 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     [notify, reload],
   );
 
+  const saveSettings = useCallback(
+    async (nextSettings: AppSettings, silent = false) => {
+      const saved = await kaitoriRepository.saveSettings(nextSettings);
+      await reload();
+      if (!silent) notify('success', '運賃・作業時給設定を保存しました');
+      return saved;
+    },
+    [notify, reload],
+  );
+
   const resetToSeed = useCallback(async () => {
     const next = await kaitoriRepository.resetToSeed();
     setDataset(next);
@@ -336,6 +370,22 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     [notify],
   );
 
+  const resolvedSettings = useMemo<AppSettings>(() => {
+    const raw = dataset.settings;
+    return {
+      hourlyWage: raw?.hourlyWage ?? DEFAULT_APP_SETTINGS.hourlyWage,
+      assignees:
+        raw?.assignees && raw.assignees.length > 0
+          ? raw.assignees
+          : DEFAULT_APP_SETTINGS.assignees,
+      shippingRates: {
+        ...DEFAULT_SHIPPING_RATES,
+        ...(raw?.shippingRates ?? {}),
+      },
+      updatedAt: raw?.updatedAt ?? '',
+    };
+  }, [dataset.settings]);
+
   const value: AppDataContextValue = {
     customers: dataset.customers,
     deals: dataset.deals,
@@ -343,6 +393,7 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     sales: dataset.sales,
     floorPrices: dataset.floorPrices,
     marketingCosts: dataset.marketingCosts,
+    settings: resolvedSettings,
     isLoading,
     toast,
     dismissToast,
@@ -364,6 +415,7 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     saveMarketingCost,
     saveMarketingCostsBulk,
     deleteMarketingCost,
+    saveSettings,
     resetToSeed,
     clearAllData,
     exportBackupJson,

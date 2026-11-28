@@ -1,4 +1,5 @@
 import type {
+  AppSettings,
   Customer,
   Deal,
   FloorPriceItem,
@@ -41,6 +42,9 @@ export interface IKaitoriRepository {
   saveMarketingCost(cost: MarketingCost): Promise<MarketingCost>;
   saveMarketingCostsBulk(costs: MarketingCost[]): Promise<MarketingCost[]>;
   deleteMarketingCost(id: string): Promise<void>;
+
+  getSettings(): Promise<AppSettings>;
+  saveSettings(settings: AppSettings): Promise<AppSettings>;
 
   replaceAll(dataset: KaitoriDataset): Promise<KaitoriDataset>;
   resetToSeed(): Promise<KaitoriDataset>;

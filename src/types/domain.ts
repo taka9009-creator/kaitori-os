@@ -110,6 +110,7 @@ export type ConditionRank = (typeof CONDITION_RANKS)[number];
 
 export const TARGET_CHANNELS = [
   'ネット単品',
+  '自社EC・地域直販',
   '市場山売り',
   '浜屋・スクラップ',
   '業販',
@@ -127,6 +128,61 @@ export const ITEM_STATUSES = [
 ] as const;
 export type ItemStatus = (typeof ITEM_STATUSES)[number];
 
+export const SHIPPING_SIZE_KEYS = [
+  'クリックポスト',
+  '宅急便コンパクト',
+  '60サイズ',
+  '80サイズ',
+  '100サイズ',
+  '120サイズ',
+  '140サイズ',
+  '160サイズ',
+  '大型家財・直接引取',
+] as const;
+export type ShippingSizeKey = (typeof SHIPPING_SIZE_KEYS)[number];
+
+export const DEFAULT_SHIPPING_RATES: Record<ShippingSizeKey, number> = {
+  クリックポスト: 185,
+  宅急便コンパクト: 450,
+  '60サイズ': 750,
+  '80サイズ': 950,
+  '100サイズ': 1180,
+  '120サイズ': 1450,
+  '140サイズ': 1700,
+  '160サイズ': 1950,
+  '大型家財・直接引取': 0,
+};
+
+export const DISCOUNT_CONTRACT_SHIPPING_RATES: Record<ShippingSizeKey, number> = {
+  クリックポスト: 185,
+  宅急便コンパクト: 380,
+  '60サイズ': 580,
+  '80サイズ': 740,
+  '100サイズ': 920,
+  '120サイズ': 1140,
+  '140サイズ': 1350,
+  '160サイズ': 1550,
+  '大型家財・直接引取': 0,
+};
+
+export const AUTHENTICITY_STATUSES = [
+  '不要',
+  '要確認',
+  '確認済(自社)',
+  '確認済(外部API/鑑定)',
+] as const;
+export type AuthenticityStatus = (typeof AUTHENTICITY_STATUSES)[number];
+
+export interface ItemAiDraft {
+  title: string;
+  description: string;
+  suggestedCategory: string;
+  conditionNote: string;
+  suggestedPriceMin: number;
+  suggestedPriceMax: number;
+  generatedAt: string;
+}
+
 export interface Item {
   id: string;
   dealId: string | null;
@@ -142,6 +198,14 @@ export interface Item {
   storageLocation: string;
   acquiredDate: string; // YYYY-MM-DD
   createdAt: string;
+  // v4 ささげ・AI出品拡張項目（既存データとの後方互換維持）
+  listedDate?: string;
+  assignee?: string;
+  prepMinutes?: number;
+  shippingSize?: string;
+  estimatedShipping?: number;
+  authenticityStatus?: AuthenticityStatus;
+  aiDraft?: ItemAiDraft;
 }
 
 export const ACTUAL_CHANNELS = [
@@ -149,6 +213,7 @@ export const ACTUAL_CHANNELS = [
   'メルカリShops',
   'Amazon',
   'eBay',
+  '自社EC・地域直販',
   '古物市場',
   '浜屋・スクラップ',
   '業販',
@@ -173,6 +238,7 @@ export interface Sale {
 export const APPRAISAL_CHANNEL_PRESETS = [
   { id: 'ヤフオク', label: 'ヤフオク', feeRate: 10 },
   { id: 'メルカリShops', label: 'メルカリShops', feeRate: 10 },
+  { id: '自社EC・地域直販', label: '自社EC・地域直販', feeRate: 4 },
   { id: '古物市場', label: '古物市場', feeRate: 10 },
   { id: '業販', label: '業販', feeRate: 0 },
   { id: '浜屋・スクラップ', label: '浜屋・スクラップ', feeRate: 0 },
@@ -223,6 +289,20 @@ export interface MarketingCost {
   updatedAt: string;
 }
 
+export interface AppSettings {
+  hourlyWage: number;
+  assignees: string[];
+  shippingRates: Record<ShippingSizeKey, number>;
+  updatedAt: string;
+}
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  hourlyWage: 1200,
+  assignees: ['自分', 'パート佐藤', 'パート鈴木'],
+  shippingRates: { ...DEFAULT_SHIPPING_RATES },
+  updatedAt: '',
+};
+
 export interface KaitoriDataset {
   version: number;
   exportedAt: string;
@@ -232,6 +312,7 @@ export interface KaitoriDataset {
   sales: Sale[];
   floorPrices: FloorPriceItem[];
   marketingCosts: MarketingCost[];
+  settings?: AppSettings;
 }
 
 export type AppTab =
@@ -239,5 +320,6 @@ export type AppTab =
   | 'deals'
   | 'quick-entry'
   | 'appraisal'
+  | 'sasage-studio'
   | 'inventory'
   | 'sales-master';

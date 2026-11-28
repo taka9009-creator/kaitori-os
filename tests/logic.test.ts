@@ -9,6 +9,7 @@ import {
   parseOptionalMoneyInput,
 } from '../src/utils/format';
 import {
+  buildDailySasageReportText,
   calculateAttributePerformance,
   calculateChannelFunnelMetrics,
   calculateDealFinancials,
@@ -16,18 +17,27 @@ import {
   calculateFollowUpAlert,
   calculateMonthlyDashboardKpis,
   calculateReverseAppraisal,
+  calculateSalesEfficiencyKpis,
+  calculateSasageProfitability,
   calculateStagnation,
 } from '../src/utils/calculations';
 import {
   buildBomCsv,
   buildDealProfitTaxCsv,
+  buildEcGbpListingCsv,
   buildInventoryValuationCsv,
   buildKobutsuLedgerCsv,
   DEAL_PROFIT_TAX_HEADERS,
+  EC_GBP_LISTING_HEADERS,
   INVENTORY_VALUATION_HEADERS,
   KOBUTSU_LEDGER_HEADERS,
 } from '../src/utils/csvExport';
-import { createSeedDataset, createSeedFloorPrices } from '../src/repositories/seedData';
+import {
+  buildCopyableSasagePrompt,
+  generateDemoSasageDraft,
+  requiresAuthenticityHighlight,
+} from '../src/services/aiService';
+import { createSeedDataset, createSeedFloorPrices, createSeedSettings } from '../src/repositories/seedData';
 import { validateAndNormalizeDataset } from '../src/repositories/LocalStorageRepository';
 import type { Customer, Deal, FloorPriceItem, Item, MarketingCost, Sale } from '../src/types/domain';
 
@@ -124,7 +134,7 @@ test('calculateDealFinancials computes cumulative revenue and gross profit accur
   assert.equal(fin.grossProfit, 36600);
 });
 
-test('calculateStagnation checks 14-day and 30-day thresholds properly', () => {
+test('calculateStagnation checks 2-stage thresholds (3d caution, 7d warning for unlisted; 30d listedDate for listed)', () => {
   const baseItem: Item = {
     id: 'i1',
     dealId: 'd1',
@@ -138,18 +148,27 @@ test('calculateStagnation checks 14-day and 30-day thresholds properly', () => {
     allocatedBuyPrice: null,
     staffInstruction: '',
     storageLocation: '',
-    acquiredDate: '2026-11-14',
+    acquiredDate: '2026-11-20',
     createdAt: '',
   };
 
-  // 14日ちょうどは未警告、15日で警告
-  assert.equal(calculateStagnation(baseItem, '2026-11-28').alertLevel, 'none');
-  assert.equal(calculateStagnation(baseItem, '2026-11-29').alertLevel, 'warning');
+  // 未仕分け：3日ちょうど(11/23)=none、4日(11/24)=caution、7日ちょうど(11/27)=caution、8日(11/28)=warning
+  assert.equal(calculateStagnation(baseItem, '2026-11-23').alertLevel, 'none');
+  assert.equal(calculateStagnation(baseItem, '2026-11-24').alertLevel, 'caution');
+  assert.equal(calculateStagnation(baseItem, '2026-11-27').alertLevel, 'caution');
+  assert.equal(calculateStagnation(baseItem, '2026-11-28').alertLevel, 'warning');
 
   const prepItem: Item = { ...baseItem, status: '出品準備中' };
-  assert.equal(calculateStagnation(prepItem, '2026-11-29').alertLevel, 'warning');
+  assert.equal(calculateStagnation(prepItem, '2026-11-24').alertLevel, 'caution');
+  assert.equal(calculateStagnation(prepItem, '2026-11-28').alertLevel, 'warning');
 
-  const listedItem: Item = { ...baseItem, status: '出品中', acquiredDate: '2026-10-29' };
+  // 出品中：listedDate がある場合は listedDate 起算で 30日超を danger 判定する
+  const listedItem: Item = {
+    ...baseItem,
+    status: '出品中',
+    acquiredDate: '2026-10-01',
+    listedDate: '2026-10-29',
+  };
   // 10/29 -> 11/28 = 30日 (未警告), 11/29 = 31日 (danger)
   assert.equal(calculateStagnation(listedItem, '2026-11-28').alertLevel, 'none');
   assert.equal(calculateStagnation(listedItem, '2026-11-29').alertLevel, 'danger');
@@ -598,7 +617,8 @@ test('buildInventoryValuationCsv computes stocktake as-of date including retroac
   const linesToday = resToday.csv.slice(1).trimEnd().split('\r\n');
   assert.equal(linesToday[0], INVENTORY_VALUATION_HEADERS.join(','));
   assert.equal(resToday.itemCount, 8);
-  assert.equal(resToday.alertCount, 4);
+  // 未出品3日超(caution: item_seed_11) + 7日超(warning: item_seed_7,8) + 出品30日超(danger: item_seed_12,13) = 5件
+  assert.equal(resToday.alertCount, 5);
 
   // 2026-11-15（過去時点）：この時点以前に仕入れており、売却日が11-15より後の商品も含まれる
   const resPast = buildInventoryValuationCsv({
@@ -609,4 +629,144 @@ test('buildInventoryValuationCsv computes stocktake as-of date including retroac
     asOfDate: '2026-11-15',
   });
   assert.ok(resPast.itemCount >= 4);
+});
+
+test('calculateSasageProfitability determines net profit and bulk market cutoff accurately', () => {
+  // 売価15,000円 - 手数料10%(1,500) - 送料750 - 作業費(15分/60*1200=300) = 12,450円 (黒字)
+  const profitCase = calculateSasageProfitability({
+    expectedSalePrice: 15000,
+    feeRatePercent: 10,
+    shippingCost: 750,
+    prepMinutes: 15,
+    hourlyWage: 1200,
+    allocatedBuyPrice: 5000,
+  });
+  assert.equal(profitCase.feeAmount, 1500);
+  assert.equal(profitCase.laborCost, 300);
+  assert.equal(profitCase.netProceedsAfterPrep, 12450);
+  assert.equal(profitCase.profitAfterBuyCost, 7450);
+  assert.equal(profitCase.recommendation, 'ec_single');
+
+  // 売価1,000円 - 手数料10%(100) - 送料750 - 作業費(30分*1200=600) = -450円 (コスト負け→市場山売り)
+  const deficitCase = calculateSasageProfitability({
+    expectedSalePrice: 1000,
+    feeRatePercent: 10,
+    shippingCost: 750,
+    prepMinutes: 30,
+    hourlyWage: 1200,
+    allocatedBuyPrice: null,
+  });
+  assert.equal(deficitCase.netProceedsAfterPrep, -450);
+  assert.equal(deficitCase.recommendation, 'bulk_market');
+});
+
+test('calculateSalesEfficiencyKpis and buildDailySasageReportText aggregate EC ratio, stagnation, and staff productivity', () => {
+  const seed = createSeedDataset(new Date(2026, 10, 28));
+  const settings = createSeedSettings(new Date(2026, 10, 28));
+  const kpis = calculateMonthlyDashboardKpis(seed.deals, seed.items, seed.sales, '2026-11', '2026-11-28');
+  const eff = calculateSalesEfficiencyKpis(seed.items, seed.sales, settings, '2026-11-28');
+
+  assert.equal(eff.unlistedWarningCount, 2); // item_seed_7(18d), item_seed_8(16d)
+  assert.equal(eff.unlistedCautionCount, 1); // item_seed_11(5d)
+  assert.equal(eff.listedDangerCount, 2); // item_seed_12(35d), item_seed_13(32d)
+  assert.equal(eff.listedTodayCount, 1); // item_seed_2
+  assert.ok(eff.ecRatePercent > 50 && eff.ecRatePercent <= 100);
+  assert.ok(eff.assigneeStats.some((a) => a.assignee === 'パート佐藤' && a.avgMinutes === 10));
+
+  const report = buildDailySasageReportText({
+    kpis,
+    efficiency: eff,
+    hourlyWage: settings.hourlyWage,
+    referenceDateISO: '2026-11-28',
+  });
+  assert.ok(report.includes('本日出品完了：1品'));
+  assert.ok(report.includes('パート佐藤'));
+});
+
+test('buildEcGbpListingCsv exports active listings with BOM and AI draft fallback prices', () => {
+  const seed = createSeedDataset(new Date(2026, 10, 28));
+  const res = buildEcGbpListingCsv({ items: seed.items });
+  assert.ok(res.csv.startsWith('\uFEFF'));
+  const lines = res.csv.slice(1).trimEnd().split('\r\n');
+  assert.equal(lines[0], EC_GBP_LISTING_HEADERS.join(','));
+  assert.equal(res.rowCount, 4); // 出品中の4件
+  assert.ok(lines.some((l) => l.includes('SEIKO セイコー プレザージュ') && l.includes('28000')));
+  assert.ok(lines.some((l) => l.includes('42800') && l.includes('在庫あり')));
+});
+
+test('demo AI draft, authenticity highlight, and v3->v4 dataset backward compatibility work reliably', () => {
+  const itemBrand: Item = {
+    id: 'i_brand',
+    dealId: null,
+    name: 'ロレックス デイトジャスト 16233',
+    kobutsuCategory: '時計・宝飾品類',
+    unitType: '単品',
+    quantityOrWeight: '1本',
+    conditionRank: 'A',
+    targetChannel: '自社EC・地域直販',
+    status: '未仕分け',
+    allocatedBuyPrice: 350000,
+    staffInstruction: '開始680,000円 / 下限620,000円。日差良好',
+    storageLocation: '金庫',
+    acquiredDate: '2026-11-28',
+    createdAt: '',
+  };
+  assert.equal(requiresAuthenticityHighlight(itemBrand), true);
+
+  const draft = generateDemoSasageDraft({
+    itemName: itemBrand.name,
+    kobutsuCategory: itemBrand.kobutsuCategory,
+    conditionRank: itemBrand.conditionRank,
+    unitType: itemBrand.unitType,
+    quantityOrWeight: itemBrand.quantityOrWeight,
+    allocatedBuyPrice: itemBrand.allocatedBuyPrice,
+    staffInstruction: itemBrand.staffInstruction,
+    images: [],
+  });
+  assert.equal(draft.suggestedPriceMin, 620000);
+  assert.equal(draft.suggestedPriceMax, 680000);
+  assert.ok(draft.title.includes('ロレックス'));
+
+  const prompt = buildCopyableSasagePrompt({
+    itemName: itemBrand.name,
+    kobutsuCategory: itemBrand.kobutsuCategory,
+    conditionRank: itemBrand.conditionRank,
+    unitType: itemBrand.unitType,
+    quantityOrWeight: itemBrand.quantityOrWeight,
+    allocatedBuyPrice: itemBrand.allocatedBuyPrice,
+    staffInstruction: itemBrand.staffInstruction,
+    images: [],
+  });
+  assert.ok(prompt.includes('680,000'));
+
+  // 旧v3形式（settings・新規オプショナル項目なし）を読み込んでも欠損せず正規化される
+  const legacyV3 = {
+    version: 3,
+    exportedAt: '2026-11-20T00:00:00Z',
+    customers: [],
+    deals: [],
+    items: [
+      {
+        id: 'legacy_1',
+        dealId: null,
+        name: '旧形式テスト品',
+        kobutsuCategory: '道具類',
+        unitType: '単品',
+        quantityOrWeight: '1点',
+        conditionRank: 'B',
+        targetChannel: 'ネット単品',
+        status: '未仕分け',
+        allocatedBuyPrice: 1000,
+        staffInstruction: '',
+        storageLocation: '',
+        acquiredDate: '2026-11-20',
+        createdAt: '2026-11-20T00:00:00Z',
+      },
+    ],
+    sales: [],
+  };
+  const normalized = validateAndNormalizeDataset(legacyV3);
+  assert.equal(normalized.items.length, 1);
+  assert.equal(normalized.settings?.hourlyWage, 1200);
+  assert.equal(normalized.settings?.shippingRates['クリックポスト'], 185);
 });

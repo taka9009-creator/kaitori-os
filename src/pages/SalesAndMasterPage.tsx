@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BellRing,
   BookOpen,
@@ -7,12 +7,18 @@ import {
   Coins,
   Download,
   Edit3,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
+  KeyRound,
   Megaphone,
   Plus,
   RotateCcw,
+  Save,
   Search,
+  Sparkles,
   Trash2,
+  Truck,
   Upload,
 } from 'lucide-react';
 import { useAppData } from '../context/AppDataContext';
@@ -21,12 +27,16 @@ import {
   ACTUAL_CHANNELS,
   CUSTOMER_ATTRIBUTES,
   CUSTOMER_TYPES,
+  DEFAULT_SHIPPING_RATES,
+  DISCOUNT_CONTRACT_SHIPPING_RATES,
+  SHIPPING_SIZE_KEYS,
   type ActualChannel,
   type Customer,
   type CustomerAttribute,
   type CustomerType,
   type MarketingCost,
   type Sale,
+  type ShippingSizeKey,
 } from '../types/domain';
 import {
   calculateDealFinancials,
@@ -35,6 +45,7 @@ import {
 } from '../utils/calculations';
 import {
   buildDealProfitTaxCsv,
+  buildEcGbpListingCsv,
   buildInventoryValuationCsv,
   buildKobutsuLedgerCsv,
   downloadCsvFile,
@@ -50,7 +61,14 @@ import {
   todayISO,
   toISODate,
 } from '../utils/format';
+import {
+  clearStoredGeminiApiKey,
+  GEMINI_SASAGE_MODEL,
+  getStoredGeminiApiKey,
+  setStoredGeminiApiKey,
+} from '../services/aiService';
 import { ConfirmDialog } from '../components/common/ConfirmDialog';
+import { CurrencyInput } from '../components/common/CurrencyInput';
 import { EmptyState } from '../components/common/EmptyState';
 import { FollowUpBadge } from '../components/common/StatusBadge';
 import { CustomerFormModal } from '../components/modals/CustomerFormModal';
@@ -71,9 +89,11 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
     sales,
     floorPrices,
     marketingCosts,
+    settings,
     deleteCustomer,
     deleteSale,
     deleteMarketingCost,
+    saveSettings,
     resetToSeed,
     clearAllData,
     exportBackupJson,
@@ -82,6 +102,22 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
   } = useAppData();
 
   const [subTab, setSubTab] = useState<SubTab>('sales');
+
+  // AI連携・送料・時給設定ステート
+  const [geminiApiKeyDraft, setGeminiApiKeyDraft] = useState(() => getStoredGeminiApiKey());
+  const [hasSavedApiKey, setHasSavedApiKey] = useState(() => Boolean(getStoredGeminiApiKey()));
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [hourlyWageDraft, setHourlyWageDraft] = useState(settings.hourlyWage);
+  const [assigneesDraft, setAssigneesDraft] = useState(settings.assignees.join(', '));
+  const [shippingRatesDraft, setShippingRatesDraft] = useState<Record<ShippingSizeKey, number>>({
+    ...settings.shippingRates,
+  });
+
+  useEffect(() => {
+    setHourlyWageDraft(settings.hourlyWage);
+    setAssigneesDraft(settings.assignees.join(', '));
+    setShippingRatesDraft({ ...settings.shippingRates });
+  }, [settings]);
 
   // 売上履歴フィルタ
   const [saleMonthFilter, setSaleMonthFilter] = useState<string>('all');
@@ -277,6 +313,52 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
       }),
     [customers, deals, items, sales, stocktakeAsOfDate],
   );
+
+  const ecGbpPreview = useMemo(() => buildEcGbpListingCsv({ items }), [items]);
+
+  const handleSaveGeminiKey = () => {
+    const trimmed = geminiApiKeyDraft.trim();
+    setStoredGeminiApiKey(trimmed);
+    setHasSavedApiKey(Boolean(trimmed));
+    notify(
+      'success',
+      trimmed
+        ? 'Gemini APIキーをブラウザ専用領域に保存しました'
+        : 'Gemini APIキー設定をクリアしました',
+    );
+  };
+
+  const handleClearGeminiKey = () => {
+    clearStoredGeminiApiKey();
+    setGeminiApiKeyDraft('');
+    setHasSavedApiKey(false);
+    notify('success', '保存済みのGemini APIキーを削除しました');
+  };
+
+  const handleSaveSettingsForm = async () => {
+    const parsedAssignees = assigneesDraft
+      .split(/[,、]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await saveSettings({
+      hourlyWage: Math.max(0, hourlyWageDraft),
+      assignees: parsedAssignees.length > 0 ? parsedAssignees : ['自分'],
+      shippingRates: { ...shippingRatesDraft },
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const handleDownloadEcGbpCsv = () => {
+    if (ecGbpPreview.rowCount === 0) {
+      notify('error', '現在「出品中」ステータスの商品がありません');
+      return;
+    }
+    downloadCsvFile(`ec-gbp-listings_${todayISO()}.csv`, ecGbpPreview.csv);
+    notify(
+      'success',
+      `自社EC / GBP掲載用CSVを出力しました（${ecGbpPreview.rowCount}件）`,
+    );
+  };
 
   const applyLedgerPreset = (preset: 'thisMonth' | 'lastMonth' | 'thisYear' | 'all') => {
     const now = new Date();
@@ -904,6 +986,162 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
       {/* データ管理・設定タブ */}
       {subTab === 'data' && (
         <div className="space-y-5">
+          {/* AI連携・契約運賃・時給設定 */}
+          <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-5">
+            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-[#1E3A8A]" />
+                  <h2 className="text-base font-bold text-slate-900">
+                    AIささげ連携・契約運賃・時給設定
+                  </h2>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Gemini APIキー・ささげ作業時給・自社契約（特約）送料マスタを設定します
+                </p>
+              </div>
+              <span
+                className={`inline-flex w-fit items-center rounded-md border px-2.5 py-1 text-[11px] font-semibold ${
+                  hasSavedApiKey
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : 'border-slate-200 bg-slate-50 text-slate-600'
+                }`}
+              >
+                {hasSavedApiKey ? 'Gemini APIキー設定済' : 'Gemini APIキー未設定（デモ生成動作可）'}
+              </span>
+            </div>
+
+            <div className="grid gap-5 lg:grid-cols-12">
+              {/* Gemini API Key + 時給 + 担当者 */}
+              <div className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/50 p-4 lg:col-span-5">
+                <div className="space-y-2">
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                    <KeyRound className="h-3.5 w-3.5 text-[#1E3A8A]" />
+                    Gemini API Key（ブラウザ内ローカル保存）
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <div className="relative flex-1">
+                      <input
+                        type={showApiKey ? 'text' : 'password'}
+                        value={geminiApiKeyDraft}
+                        onChange={(e) => setGeminiApiKeyDraft(e.target.value)}
+                        placeholder="AIza..."
+                        aria-label="Gemini API Key"
+                        className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white pl-3 pr-9 text-xs focus:border-[#1E3A8A] focus:outline-none sm:text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowApiKey((v) => !v)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                        aria-label={showApiKey ? 'APIキーを隠す' : 'APIキーを表示'}
+                      >
+                        {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleSaveGeminiKey}
+                      className="min-h-[40px] rounded-lg bg-[#1E3A8A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#172D6B]"
+                    >
+                      保存
+                    </button>
+                    {hasSavedApiKey && (
+                      <button
+                        type="button"
+                        onClick={handleClearGeminiKey}
+                        className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50"
+                      >
+                        削除
+                      </button>
+                    )}
+                  </div>
+                  <p className="rounded-lg border border-blue-200 bg-blue-50/60 px-3 py-2 text-[11px] leading-relaxed text-slate-700">
+                    APIキーはブラウザ内のみに保存され、GoogleのAPI以外へは送信されません（JSONバックアップ出力にも含まれません）。利用モデル：
+                    <code className="ml-1 rounded bg-white px-1 py-0.5 font-semibold text-[#1E3A8A]">
+                      {GEMINI_SASAGE_MODEL}
+                    </code>
+                  </p>
+                </div>
+
+                <div className="grid gap-3 border-t border-slate-200 pt-3 sm:grid-cols-2 lg:grid-cols-1">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">
+                      ささげ・出品作業の基準時給（円/時間）
+                    </label>
+                    <CurrencyInput value={hourlyWageDraft} onChange={setHourlyWageDraft} />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">
+                      ささげ担当者プリセット（カンマ区切り）
+                    </label>
+                    <input
+                      type="text"
+                      value={assigneesDraft}
+                      onChange={(e) => setAssigneesDraft(e.target.value)}
+                      placeholder="自分, パート佐藤, パート鈴木"
+                      className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs sm:text-sm focus:border-[#1E3A8A] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* サイズ別 自社契約運賃マスタ */}
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/50 p-4 lg:col-span-7">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                    <Truck className="h-4 w-4 text-[#1E3A8A]" />
+                    サイズ別 自社契約運賃マスタ（最安送料チェッカー連動）
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShippingRatesDraft({ ...DISCOUNT_CONTRACT_SHIPPING_RATES })
+                      }
+                      className="min-h-[32px] rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-[#1E3A8A] hover:bg-blue-50"
+                    >
+                      特約運賃目安(20〜25%安)をセット
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShippingRatesDraft({ ...DEFAULT_SHIPPING_RATES })}
+                      className="min-h-[32px] rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+                    >
+                      標準運賃に戻す
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  {SHIPPING_SIZE_KEYS.map((size) => (
+                    <div key={size}>
+                      <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                        {size}
+                      </label>
+                      <CurrencyInput
+                        value={shippingRatesDraft[size] ?? 0}
+                        onChange={(val) =>
+                          setShippingRatesDraft((prev) => ({ ...prev, [size]: val }))
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex justify-end border-t border-slate-200 pt-3">
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveSettingsForm()}
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[#1E3A8A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] sm:text-sm"
+                  >
+                    <Save className="h-4 w-4" />
+                    作業時給・契約運賃設定を保存
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
           {/* 実務・法令対応CSVエクスポート */}
           <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
             <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
@@ -911,7 +1149,7 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
                 <div className="flex items-center gap-2">
                   <FileSpreadsheet className="h-4 w-4 text-[#1E3A8A]" />
                   <h2 className="text-base font-bold text-slate-900">
-                    実務・法令対応 CSVエクスポート
+                    実務・法令対応 / EC掲載用 CSVエクスポート
                   </h2>
                 </div>
                 <p className="mt-0.5 text-xs text-slate-500">
@@ -923,7 +1161,7 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
               </span>
             </div>
 
-            <div className="grid gap-4 xl:grid-cols-3">
+            <div className="grid gap-4 md:grid-cols-2 2xl:grid-cols-4">
               {/* 1. 古物台帳用CSV */}
               <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
                 <div className="space-y-3">
@@ -1191,6 +1429,46 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
                   >
                     <Download className="h-4 w-4" />
                     滞留在庫棚卸CSVをダウンロード
+                  </button>
+                </div>
+              </div>
+
+              {/* 4. 自社EC / Googleビジネスプロフィール掲載用CSV */}
+              <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
+                <div className="space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#1E3A8A] text-white">
+                      <Sparkles className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        4. 自社EC / GBP掲載用CSV
+                      </h3>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
+                        出品中商品のタイトル・説明文・価格・カテゴリ・状態・在庫ステータスを出力
+                      </p>
+                    </div>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-slate-500">
+                    AIささげスタジオで生成した商品名・説明文・想定価格がそのまま反映されます。
+                  </p>
+                </div>
+
+                <div className="space-y-2 border-t border-slate-200 pt-3">
+                  <div className="flex items-center justify-between text-xs text-slate-600">
+                    <span>出力対象（出品中）</span>
+                    <strong className="text-slate-900 tabular-nums">
+                      {ecGbpPreview.rowCount}件
+                    </strong>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDownloadEcGbpCsv}
+                    disabled={ecGbpPreview.rowCount === 0}
+                    className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] disabled:cursor-not-allowed disabled:opacity-45 sm:text-sm"
+                  >
+                    <Download className="h-4 w-4" />
+                    自社EC / GBP用CSVをダウンロード
                   </button>
                 </div>
               </div>

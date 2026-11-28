@@ -1,8 +1,12 @@
 import {
   ACQUISITION_CHANNELS,
   CUSTOMER_ATTRIBUTES,
+  DEFAULT_APP_SETTINGS,
+  DEFAULT_SHIPPING_RATES,
+  SHIPPING_SIZE_KEYS,
   type AcquisitionChannel,
   type ActualChannel,
+  type AppSettings,
   type AppraisalChannelId,
   type Customer,
   type CustomerAttribute,
@@ -11,10 +15,11 @@ import {
   type Item,
   type MarketingCost,
   type Sale,
+  type ShippingSizeKey,
   type TargetChannel,
   type UnitType,
 } from '../types/domain';
-import { parseLocalDate, todayISO } from './format';
+import { formatYen, parseLocalDate, todayISO } from './format';
 
 export interface DealFinancials {
   salesCount: number;
@@ -70,53 +75,77 @@ export function calculateSaleNet(sale: Sale): number {
   return sale.salePrice - sale.fee - sale.shippingCost;
 }
 
-export type StagnationAlertLevel = 'none' | 'warning' | 'danger';
+export type StagnationAlertLevel = 'none' | 'caution' | 'warning' | 'danger';
+export type StagnationStage = 'none' | 'unlisted' | 'listed';
 
 export interface StagnationInfo {
   days: number | null;
   alertLevel: StagnationAlertLevel;
+  stage: StagnationStage;
   label: string | null;
 }
 
 /**
- * 在庫滞留日数と警告判定を計算する（未売却・未処分のみ対象）。
- * - 「未仕分け」「出品準備中」で 14日超 → 注意バッジ (warning)
- * - 「出品中」で 30日超 → 市場流し検討アラート (danger)
+ * 2段階の在庫滞留日数と警告判定を計算する（未売却・未処分のみ対象）。
+ * - 未出品滞留（仕入日→今日）：「未仕分け」「出品準備中」で 7日超→警告(warning)、3日超→注意(caution)
+ * - 販売滞留（出品日→今日）：「出品中」で 30日超→値下げ・市場流し検討(danger)
  */
 export function calculateStagnation(
   item: Item,
   referenceDateISO: string = todayISO(),
 ): StagnationInfo {
   if (item.status === '売却済' || item.status === '処分・廃棄') {
-    return { days: null, alertLevel: 'none', label: null };
+    return { days: null, alertLevel: 'none', stage: 'none', label: null };
   }
 
-  const acquired = parseLocalDate(item.acquiredDate);
   const reference = parseLocalDate(referenceDateISO);
-  if (!acquired || !reference) {
-    return { days: null, alertLevel: 'none', label: null };
+  if (!reference) {
+    return { days: null, alertLevel: 'none', stage: 'none', label: null };
   }
 
-  const diffMs = reference.getTime() - acquired.getTime();
-  const days = Math.max(0, Math.floor(diffMs / 86_400_000));
-
-  if ((item.status === '未仕分け' || item.status === '出品準備中') && days > 14) {
-    return {
-      days,
-      alertLevel: 'warning',
-      label: `未出品 ${days}日超・注意`,
-    };
+  if (item.status === '未仕分け' || item.status === '出品準備中') {
+    const acquired = parseLocalDate(item.acquiredDate);
+    if (!acquired) {
+      return { days: null, alertLevel: 'none', stage: 'unlisted', label: null };
+    }
+    const days = Math.max(0, Math.floor((reference.getTime() - acquired.getTime()) / 86_400_000));
+    if (days > 7) {
+      return {
+        days,
+        alertLevel: 'warning',
+        stage: 'unlisted',
+        label: `未出品 ${days}日超・警告`,
+      };
+    }
+    if (days > 3) {
+      return {
+        days,
+        alertLevel: 'caution',
+        stage: 'unlisted',
+        label: `未出品 ${days}日超・注意`,
+      };
+    }
+    return { days, alertLevel: 'none', stage: 'unlisted', label: null };
   }
 
-  if (item.status === '出品中' && days > 30) {
+  // 「出品中」の販売滞留は listedDate を起算日とし、未設定時のみ acquiredDate へフォールバック
+  const baseIso = item.listedDate || item.acquiredDate;
+  const listedBase = parseLocalDate(baseIso);
+  if (!listedBase) {
+    return { days: null, alertLevel: 'none', stage: 'listed', label: null };
+  }
+  const days = Math.max(0, Math.floor((reference.getTime() - listedBase.getTime()) / 86_400_000));
+
+  if (days > 30) {
     return {
       days,
       alertLevel: 'danger',
-      label: `出品 ${days}日超・市場流し検討`,
+      stage: 'listed',
+      label: `出品 ${days}日超・値下げ/市場流し検討`,
     };
   }
 
-  return { days, alertLevel: 'none', label: null };
+  return { days, alertLevel: 'none', stage: 'listed', label: null };
 }
 
 export interface DashboardKpis {
@@ -133,6 +162,7 @@ export interface DashboardKpis {
   totalExpenses: number; // travelCost + otherExpense + fee + shippingCost
   grossProfit: number;
   avgGrossProfitPerVisit: number;
+  stagnationCautionCount: number;
   stagnationWarningCount: number;
   stagnationDangerCount: number;
   stagnationTotalCount: number;
@@ -186,10 +216,12 @@ export function calculateMonthlyDashboardKpis(
   const grossProfit = totalRevenue - totalBuyPrice - totalExpenses;
   const avgGrossProfitPerVisit = visitCount > 0 ? Math.round(grossProfit / visitCount) : 0;
 
+  let stagnationCautionCount = 0;
   let stagnationWarningCount = 0;
   let stagnationDangerCount = 0;
   for (const item of items) {
     const info = calculateStagnation(item, referenceDateISO);
+    if (info.alertLevel === 'caution') stagnationCautionCount += 1;
     if (info.alertLevel === 'warning') stagnationWarningCount += 1;
     if (info.alertLevel === 'danger') stagnationDangerCount += 1;
   }
@@ -208,9 +240,11 @@ export function calculateMonthlyDashboardKpis(
     totalExpenses,
     grossProfit,
     avgGrossProfitPerVisit,
+    stagnationCautionCount,
     stagnationWarningCount,
     stagnationDangerCount,
-    stagnationTotalCount: stagnationWarningCount + stagnationDangerCount,
+    stagnationTotalCount:
+      stagnationCautionCount + stagnationWarningCount + stagnationDangerCount,
   };
 }
 
@@ -219,6 +253,8 @@ export function calculateMonthlyDashboardKpis(
  */
 export function guessDefaultActualChannel(targetChannel: TargetChannel): ActualChannel {
   switch (targetChannel) {
+    case '自社EC・地域直販':
+      return '自社EC・地域直販';
     case 'ネット単品':
     case 'パート出品棚':
       return 'ヤフオク';
@@ -387,6 +423,8 @@ export function mapAppraisalChannelToTargetChannel(
   channel: AppraisalChannelId,
 ): TargetChannel {
   switch (channel) {
+    case '自社EC・地域直販':
+      return '自社EC・地域直販';
     case '古物市場':
       return '市場山売り';
     case '業販':
@@ -659,4 +697,285 @@ export function calculateFollowUpAlert(
     alertLevel: 'scheduled',
     label: `あと${daysUntil}日`,
   };
+}
+
+// =============================================================================
+// ささげ出品採算チェック・販売効率化KPI・作業日報
+// =============================================================================
+
+export function getShippingRateForSize(
+  size: string | undefined,
+  settings: AppSettings = DEFAULT_APP_SETTINGS,
+): number {
+  if (!size) return settings.shippingRates['80サイズ'] ?? DEFAULT_SHIPPING_RATES['80サイズ'];
+  if ((SHIPPING_SIZE_KEYS as readonly string[]).includes(size)) {
+    const key = size as ShippingSizeKey;
+    return settings.shippingRates[key] ?? DEFAULT_SHIPPING_RATES[key];
+  }
+  return DEFAULT_SHIPPING_RATES['80サイズ'];
+}
+
+export interface SasageProfitabilityInput {
+  expectedSalePrice: number;
+  feeRatePercent: number;
+  shippingCost: number;
+  prepMinutes: number;
+  hourlyWage: number;
+  allocatedBuyPrice?: number | null;
+}
+
+export interface SasageProfitabilityResult {
+  expectedSalePrice: number;
+  feeAmount: number;
+  shippingCost: number;
+  laborCost: number;
+  netProceedsAfterPrep: number; // 想定売価 - 手数料 - 送料 - 推定出品作業コスト
+  profitAfterBuyCost: number | null; // 配賦仕入がある場合の実質残余粗利
+  recommendation: 'ec_single' | 'bulk_market';
+}
+
+/**
+ * 最安送料＆ささげ人件費を含めた出品採算（足切りライン）を計算する。
+ */
+export function calculateSasageProfitability(
+  input: SasageProfitabilityInput,
+): SasageProfitabilityResult {
+  const expectedSalePrice = Math.max(0, Math.round(input.expectedSalePrice));
+  const feeRatePercent = Math.min(100, Math.max(0, input.feeRatePercent));
+  const shippingCost = Math.max(0, Math.round(input.shippingCost));
+  const prepMinutes = Math.max(0, input.prepMinutes);
+  const hourlyWage = Math.max(0, Math.round(input.hourlyWage));
+
+  const feeAmount = Math.round(expectedSalePrice * (feeRatePercent / 100));
+  const laborCost = Math.round((prepMinutes / 60) * hourlyWage);
+  const netProceedsAfterPrep = expectedSalePrice - feeAmount - shippingCost - laborCost;
+  const profitAfterBuyCost =
+    input.allocatedBuyPrice !== null && input.allocatedBuyPrice !== undefined
+      ? netProceedsAfterPrep - Math.round(input.allocatedBuyPrice)
+      : null;
+
+  return {
+    expectedSalePrice,
+    feeAmount,
+    shippingCost,
+    laborCost,
+    netProceedsAfterPrep,
+    profitAfterBuyCost,
+    recommendation:
+      expectedSalePrice > 0 && netProceedsAfterPrep > 0 ? 'ec_single' : 'bulk_market',
+  };
+}
+
+export const EC_ACTUAL_CHANNELS: readonly ActualChannel[] = [
+  'ヤフオク',
+  'メルカリShops',
+  'Amazon',
+  'eBay',
+  '自社EC・地域直販',
+];
+
+export const EC_TARGET_CHANNELS: readonly TargetChannel[] = [
+  'ネット単品',
+  'パート出品棚',
+  '自社EC・地域直販',
+];
+
+export interface AssigneeProductivityRow {
+  assignee: string;
+  itemCount: number;
+  measuredCount: number;
+  totalMinutes: number;
+  avgMinutes: number;
+  avgLaborCost: number;
+}
+
+export interface SalesEfficiencyKpis {
+  ecCount: number;
+  nonEcCount: number;
+  evaluatedCount: number;
+  ecRatePercent: number; // 0-100（出品済＋売却済アイテムベース）
+  soldEcCount: number;
+  soldTotalCount: number;
+  soldEcRatePercent: number; // 0-100（売却済・確定売上ベース）
+  unlistedTotalCount: number;
+  unlistedCautionCount: number; // 4〜7日（3日超）
+  unlistedWarningCount: number; // 8日〜（7日超）
+  listedTotalCount: number;
+  listedDangerCount: number; // 31日〜（30日超）
+  listedTodayCount: number;
+  assigneeStats: AssigneeProductivityRow[];
+  overallLoggedCount: number;
+  overallAvgMinutes: number;
+  overallAvgLaborCost: number;
+}
+
+/**
+ * ダッシュボード用の「自社EC化率」「2段階滞留」「担当者別ささげ生産性」を集計する。
+ */
+export function calculateSalesEfficiencyKpis(
+  items: Item[],
+  sales: Sale[],
+  settings: AppSettings = DEFAULT_APP_SETTINGS,
+  referenceDateISO: string = todayISO(),
+): SalesEfficiencyKpis {
+  const latestSaleByItem = new Map<string, Sale>();
+  for (const s of sales) {
+    if (!s.itemId) continue;
+    const prev = latestSaleByItem.get(s.itemId);
+    if (!prev || s.soldDate > prev.soldDate) {
+      latestSaleByItem.set(s.itemId, s);
+    }
+  }
+
+  let ecCount = 0;
+  let nonEcCount = 0;
+  let soldEcCount = 0;
+  let soldTotalCount = 0;
+  let unlistedTotalCount = 0;
+  let unlistedCautionCount = 0;
+  let unlistedWarningCount = 0;
+  let listedTotalCount = 0;
+  let listedDangerCount = 0;
+  let listedTodayCount = 0;
+
+  const assigneeMap = new Map<
+    string,
+    { itemCount: number; measuredCount: number; totalMinutes: number }
+  >();
+
+  let overallLoggedCount = 0;
+  let overallMeasuredCount = 0;
+  let overallTotalMinutes = 0;
+
+  for (const item of items) {
+    const stagnation = calculateStagnation(item, referenceDateISO);
+
+    if (item.status === '未仕分け' || item.status === '出品準備中') {
+      unlistedTotalCount += 1;
+      if (stagnation.alertLevel === 'caution') unlistedCautionCount += 1;
+      if (stagnation.alertLevel === 'warning') unlistedWarningCount += 1;
+    } else if (item.status === '出品中') {
+      listedTotalCount += 1;
+      if (stagnation.alertLevel === 'danger') listedDangerCount += 1;
+    }
+
+    if (item.status === '出品中' || item.status === '売却済') {
+      const linkedSale = latestSaleByItem.get(item.id);
+      const isEc = linkedSale
+        ? (EC_ACTUAL_CHANNELS as readonly string[]).includes(linkedSale.actualChannel)
+        : (EC_TARGET_CHANNELS as readonly string[]).includes(item.targetChannel);
+
+      if (isEc) ecCount += 1;
+      else nonEcCount += 1;
+
+      if (item.status === '売却済') {
+        soldTotalCount += 1;
+        if (isEc) soldEcCount += 1;
+      }
+
+      if (item.listedDate === referenceDateISO) {
+        listedTodayCount += 1;
+      }
+
+      if (item.assignee || typeof item.prepMinutes === 'number') {
+        const assigneeName = (item.assignee ?? '').trim() || '未指定';
+        const cur = assigneeMap.get(assigneeName) ?? {
+          itemCount: 0,
+          measuredCount: 0,
+          totalMinutes: 0,
+        };
+        cur.itemCount += 1;
+        overallLoggedCount += 1;
+        if (typeof item.prepMinutes === 'number' && Number.isFinite(item.prepMinutes) && item.prepMinutes >= 0) {
+          cur.measuredCount += 1;
+          cur.totalMinutes += item.prepMinutes;
+          overallMeasuredCount += 1;
+          overallTotalMinutes += item.prepMinutes;
+        }
+        assigneeMap.set(assigneeName, cur);
+      }
+    }
+  }
+
+  const evaluatedCount = ecCount + nonEcCount;
+  const ecRatePercent = evaluatedCount > 0 ? (ecCount / evaluatedCount) * 100 : 0;
+  const soldEcRatePercent = soldTotalCount > 0 ? (soldEcCount / soldTotalCount) * 100 : 0;
+
+  const hourlyWage = Math.max(0, settings.hourlyWage);
+  const assigneeStats: AssigneeProductivityRow[] = Array.from(assigneeMap.entries())
+    .map(([assignee, stat]) => {
+      const avgMinutes =
+        stat.measuredCount > 0 ? Math.round((stat.totalMinutes / stat.measuredCount) * 10) / 10 : 0;
+      const avgLaborCost = Math.round((avgMinutes / 60) * hourlyWage);
+      return {
+        assignee,
+        itemCount: stat.itemCount,
+        measuredCount: stat.measuredCount,
+        totalMinutes: Math.round(stat.totalMinutes),
+        avgMinutes,
+        avgLaborCost,
+      };
+    })
+    .sort((a, b) => b.itemCount - a.itemCount || a.assignee.localeCompare(b.assignee, 'ja'));
+
+  const overallAvgMinutes =
+    overallMeasuredCount > 0
+      ? Math.round((overallTotalMinutes / overallMeasuredCount) * 10) / 10
+      : 0;
+  const overallAvgLaborCost = Math.round((overallAvgMinutes / 60) * hourlyWage);
+
+  return {
+    ecCount,
+    nonEcCount,
+    evaluatedCount,
+    ecRatePercent,
+    soldEcCount,
+    soldTotalCount,
+    soldEcRatePercent,
+    unlistedTotalCount,
+    unlistedCautionCount,
+    unlistedWarningCount,
+    listedTotalCount,
+    listedDangerCount,
+    listedTodayCount,
+    assigneeStats,
+    overallLoggedCount,
+    overallAvgMinutes,
+    overallAvgLaborCost,
+  };
+}
+
+/**
+ * ダッシュボードからワンクリックコピーできる「本日の作業日報テキスト」を生成する。
+ */
+export function buildDailySasageReportText({
+  kpis,
+  efficiency,
+  hourlyWage,
+  referenceDateISO = todayISO(),
+}: {
+  kpis: DashboardKpis;
+  efficiency: SalesEfficiencyKpis;
+  hourlyWage: number;
+  referenceDateISO?: string;
+}): string {
+  const assigneeLines =
+    efficiency.assigneeStats.length > 0
+      ? efficiency.assigneeStats.map(
+          (row) =>
+            `  - ${row.assignee}: ${row.itemCount}品 / 平均${row.avgMinutes}分（推定コスト ${formatYen(row.avgLaborCost)}/品）`,
+        )
+      : ['  - 担当者別ログなし'];
+
+  return [
+    `【出張買取OS 本日の業務・ささげ作業日報】(${referenceDateISO})`,
+    `■ 本日出品完了：${efficiency.listedTodayCount}品（累計出品中 ${efficiency.listedTotalCount}品 / 未出品残 ${efficiency.unlistedTotalCount}品）`,
+    `■ 自社EC・ネット単品化率：${efficiency.ecRatePercent.toFixed(1)}%（ネット単品系 ${efficiency.ecCount}品 / 市場・卸・スクラップ ${efficiency.nonEcCount}品）`,
+    `■ 滞留ボトルネック状況：`,
+    `  - 未出品滞留：7日超(警告) ${efficiency.unlistedWarningCount}品 / 3日超(注意) ${efficiency.unlistedCautionCount}品`,
+    `  - 販売滞留：出品30日超(値下げ・市場流し検討) ${efficiency.listedDangerCount}品`,
+    `■ 担当者別ささげ生産性（時給 ${formatYen(hourlyWage)} 換算 / 全体平均 ${efficiency.overallAvgMinutes}分・${formatYen(efficiency.overallAvgLaborCost)}）：`,
+    ...assigneeLines,
+    `■ 集計月サマリー（${kpis.monthKey === 'all' ? '全期間' : kpis.monthKey}）：訪問 ${kpis.visitCount}件 / 成約 ${kpis.contractCount}件 / 最終粗利 ${formatYen(kpis.grossProfit)}`,
+  ].join('\n');
 }

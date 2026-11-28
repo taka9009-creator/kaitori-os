@@ -6,9 +6,12 @@ import {
   CalendarClock,
   ChevronLeft,
   ChevronRight,
+  ClipboardCopy,
   Megaphone,
   Phone,
   Plus,
+  Sparkles,
+  Timer,
   TrendingUp,
   Users,
   Zap,
@@ -21,11 +24,13 @@ import {
   type Item,
 } from '../types/domain';
 import {
+  buildDailySasageReportText,
   calculateAttributePerformance,
   calculateChannelFunnelMetrics,
   calculateDealFinancials,
   calculateFollowUpAlert,
   calculateMonthlyDashboardKpis,
+  calculateSalesEfficiencyKpis,
   calculateStagnation,
 } from '../utils/calculations';
 import {
@@ -35,6 +40,7 @@ import {
   formatSignedYen,
   formatYen,
   shiftMonthKey,
+  todayISO,
 } from '../utils/format';
 import {
   DealStatusBadge,
@@ -52,14 +58,17 @@ interface DashboardPageProps {
   onNavigateTab: (tab: AppTab) => void;
   onOpenDealDetail: (dealId: string) => void;
   onOpenInventoryAlerts: () => void;
+  onOpenSasageItem?: (itemId: string) => void;
 }
 
 export function DashboardPage({
   onNavigateTab,
   onOpenDealDetail,
   onOpenInventoryAlerts,
+  onOpenSasageItem,
 }: DashboardPageProps) {
-  const { customers, deals, items, sales, marketingCosts, saveItem } = useAppData();
+  const { customers, deals, items, sales, marketingCosts, settings, saveItem, notify } =
+    useAppData();
   const [selectedMonth, setSelectedMonth] = useState<string>(() => currentMonthKey());
   const [showAllChannels, setShowAllChannels] = useState(false);
 
@@ -87,6 +96,11 @@ export function DashboardPage({
   const kpis = useMemo(
     () => calculateMonthlyDashboardKpis(deals, items, sales, selectedMonth),
     [deals, items, sales, selectedMonth],
+  );
+
+  const efficiency = useMemo(
+    () => calculateSalesEfficiencyKpis(items, sales, settings),
+    [items, sales, settings],
   );
 
   const funnelSummary = useMemo(
@@ -137,6 +151,8 @@ export function DashboardPage({
   }, [customerMap, deals, items, sales, selectedMonth]);
 
   const alertItems = useMemo(() => {
+    const rank = (lvl: string) =>
+      lvl === 'danger' ? 0 : lvl === 'warning' ? 1 : lvl === 'caution' ? 2 : 3;
     return items
       .map((item) => ({
         item,
@@ -144,12 +160,49 @@ export function DashboardPage({
       }))
       .filter((entry) => entry.stagnation.alertLevel !== 'none')
       .sort((a, b) => {
-        if (a.stagnation.alertLevel !== b.stagnation.alertLevel) {
-          return a.stagnation.alertLevel === 'danger' ? -1 : 1;
-        }
+        const diff = rank(a.stagnation.alertLevel) - rank(b.stagnation.alertLevel);
+        if (diff !== 0) return diff;
         return (b.stagnation.days ?? 0) - (a.stagnation.days ?? 0);
       });
   }, [items]);
+
+  const handleCopyDailyReport = async () => {
+    const reportText = buildDailySasageReportText({
+      kpis,
+      efficiency,
+      hourlyWage: settings.hourlyWage,
+      referenceDateISO: todayISO(),
+    });
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(reportText);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = reportText;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    notify(
+      copied ? 'success' : 'error',
+      copied
+        ? '本日の作業日報テキストをクリップボードへコピーしました'
+        : '作業日報のコピーに失敗しました',
+    );
+  };
 
   const handleMoveToMarket = async (item: Item) => {
     await saveItem({
@@ -333,9 +386,205 @@ export function DashboardPage({
             <span className="ml-1 text-xs font-medium text-slate-600">件</span>
           </div>
           <div className="mt-1 text-[11px] leading-snug text-slate-600">
-            30日超 {kpis.stagnationDangerCount}件 / 14日超 {kpis.stagnationWarningCount}件
+            販売30日超 {kpis.stagnationDangerCount} / 未出品 {kpis.stagnationWarningCount + kpis.stagnationCautionCount}件
           </div>
         </button>
+      </section>
+
+      {/* 販売効率化KPI（自社EC化率・2段階滞留・ささげ生産性＆作業ログ） */}
+      <section className="rounded-xl border border-slate-200 bg-white">
+        <div className="flex flex-col gap-3 border-b border-slate-200 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+          <div>
+            <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-900 sm:text-base">
+              <Sparkles className="h-4 w-4 text-[#1E3A8A]" />
+              販売効率化KPI（EC化率・2段階滞留・ささげ生産性）
+            </h2>
+            <p className="text-xs text-slate-500">
+              ネット単品EC化率・未出品(3日/7日)と販売(30日)の2段階滞留・担当者別出品コスト（時給 {formatYen(settings.hourlyWage)} 換算）
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleCopyDailyReport()}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <ClipboardCopy className="h-3.5 w-3.5 text-[#1E3A8A]" />
+              本日の作業日報をコピー
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('sasage-studio')}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#172D6B]"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              AI出品スタジオへ
+            </button>
+          </div>
+        </div>
+
+        <div className="grid gap-4 p-4 sm:p-5 lg:grid-cols-12">
+          {/* 1. 自社EC化率 */}
+          <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4 lg:col-span-4">
+            <div>
+              <div className="flex items-center justify-between text-xs font-semibold text-slate-600">
+                <span>自社EC・ネット単品化率</span>
+                <span className="rounded bg-white px-2 py-0.5 text-[11px] font-bold text-[#1E3A8A] border border-slate-200 tabular-nums">
+                  売却済ベース {efficiency.soldEcRatePercent.toFixed(1)}%
+                </span>
+              </div>
+              <div className="mt-2 flex items-baseline gap-2">
+                <span className="text-2xl font-bold text-[#1E3A8A] tabular-nums sm:text-3xl">
+                  {efficiency.ecRatePercent.toFixed(1)}%
+                </span>
+                <span className="text-xs text-slate-500 tabular-nums">
+                  （{efficiency.ecCount} / {efficiency.evaluatedCount}点）
+                </span>
+              </div>
+
+              {/* 比率バー */}
+              <div className="mt-3 h-3 w-full overflow-hidden rounded-full bg-slate-200">
+                <div
+                  className="h-full bg-[#1E3A8A] transition-all"
+                  style={{ width: `${Math.min(100, Math.max(0, efficiency.ecRatePercent))}%` }}
+                />
+              </div>
+              <div className="mt-2 flex items-center justify-between text-[11px] text-slate-600 tabular-nums">
+                <span>
+                  <span className="mr-1 inline-block h-2 w-2 rounded-full bg-[#1E3A8A]" />
+                  ネット単品系 {efficiency.ecCount}点
+                </span>
+                <span>
+                  <span className="mr-1 inline-block h-2 w-2 rounded-full bg-slate-400" />
+                  市場・業販・スクラップ {efficiency.nonEcCount}点
+                </span>
+              </div>
+            </div>
+            <p className="mt-3 border-t border-slate-200 pt-2.5 text-[11px] text-slate-500">
+              ヤフオク / メルカリShops / Amazon / eBay / 自社EC の比率を可視化
+            </p>
+          </div>
+
+          {/* 2. 滞留日数の2段階表示 */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3 lg:col-span-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-600">2段階滞留ボトルネック監視</span>
+              <span className="text-[11px] text-slate-500 tabular-nums">
+                本日出品完了 {efficiency.listedTodayCount}品
+              </span>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-slate-800">
+                  未出品滞留（仕入日→今日）
+                </span>
+                <span className="text-[11px] text-slate-500 tabular-nums">
+                  待機計 {efficiency.unlistedTotalCount}品
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <span
+                  className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-bold tabular-nums ${
+                    efficiency.unlistedWarningCount > 0
+                      ? 'border-red-200 bg-red-50 text-red-700'
+                      : 'border-slate-200 bg-slate-50 text-slate-600'
+                  }`}
+                >
+                  7日超・警告：{efficiency.unlistedWarningCount}件
+                </span>
+                <span
+                  className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-bold tabular-nums ${
+                    efficiency.unlistedCautionCount > 0
+                      ? 'border-amber-200 bg-amber-50 text-amber-800'
+                      : 'border-slate-200 bg-slate-50 text-slate-600'
+                  }`}
+                >
+                  3日超・注意：{efficiency.unlistedCautionCount}件
+                </span>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-slate-800">
+                  販売滞留（出品日→今日）
+                </span>
+                <span className="text-[11px] text-slate-500 tabular-nums">
+                  出品中 {efficiency.listedTotalCount}品
+                </span>
+              </div>
+              <div className="flex items-center justify-between pt-0.5">
+                <span
+                  className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-bold tabular-nums ${
+                    efficiency.listedDangerCount > 0
+                      ? 'border-red-200 bg-red-50 text-red-700'
+                      : 'border-slate-200 bg-slate-50 text-slate-600'
+                  }`}
+                >
+                  30日超・値下げ/市場流し：{efficiency.listedDangerCount}件
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenInventoryAlerts}
+                  className="text-[11px] font-semibold text-[#1E3A8A] hover:underline"
+                >
+                  確認 →
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* 3. ささげ生産性＆作業ログ */}
+          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 lg:col-span-4">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                <Timer className="h-4 w-4 text-[#1E3A8A]" />
+                ささげ生産性＆作業ログ
+              </span>
+              <span className="text-[11px] font-semibold text-[#1E3A8A] tabular-nums">
+                平均 {efficiency.overallAvgMinutes}分 / {formatYen(efficiency.overallAvgLaborCost)}
+              </span>
+            </div>
+
+            {efficiency.assigneeStats.length === 0 ? (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
+                AI出品スタジオで「出品完了にする」を押すと担当者別の生産性ログが蓄積されます。
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500">
+                    <tr>
+                      <th className="px-2.5 py-2">担当者</th>
+                      <th className="px-2 py-2 text-right">件数</th>
+                      <th className="px-2 py-2 text-right">平均時間</th>
+                      <th className="px-2.5 py-2 text-right">推定1品コスト</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {efficiency.assigneeStats.map((row) => (
+                      <tr key={row.assignee}>
+                        <td className="px-2.5 py-2 font-semibold text-slate-800">
+                          {row.assignee}
+                        </td>
+                        <td className="px-2 py-2 text-right tabular-nums text-slate-700">
+                          {row.itemCount}件
+                        </td>
+                        <td className="px-2 py-2 text-right tabular-nums text-slate-700">
+                          {row.avgMinutes}分/品
+                        </td>
+                        <td className="px-2.5 py-2 text-right font-bold tabular-nums text-[#1E3A8A]">
+                          {formatYen(row.avgLaborCost)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
       </section>
 
       {/* 集客経路別ファネルROI分析 */}
@@ -869,7 +1118,7 @@ export function DashboardPage({
                 滞留アラート商品
               </h2>
               <p className="text-xs text-slate-500">
-                未出品14日超・出品中30日超を優先表示
+                未出品3日超・7日超 / 出品中30日超を優先表示
               </p>
             </div>
             <button
@@ -908,6 +1157,17 @@ export function DashboardPage({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {onOpenSasageItem &&
+                      (item.status === '未仕分け' || item.status === '出品準備中') && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenSasageItem(item.id)}
+                          className="inline-flex min-h-[34px] items-center gap-1 rounded-md border border-[#1E3A8A] bg-blue-50/70 px-2.5 py-1 text-xs font-semibold text-[#1E3A8A] hover:bg-blue-100"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          AI出品へ
+                        </button>
+                      )}
                     {item.targetChannel !== '市場山売り' && (
                       <button
                         type="button"

@@ -6,6 +6,7 @@ import { DashboardPage } from './pages/DashboardPage';
 import { DealsPage } from './pages/DealsPage';
 import { QuickEntryPage } from './pages/QuickEntryPage';
 import { AppraisalToolPage } from './pages/AppraisalToolPage';
+import { SasageStudioPage } from './pages/SasageStudioPage';
 import { InventoryBoardPage } from './pages/InventoryBoardPage';
 import { SalesAndMasterPage } from './pages/SalesAndMasterPage';
 
@@ -15,6 +16,7 @@ function MainContent() {
   const [selectedDealId, setSelectedDealId] = useState<string | null>(null);
   const [inventoryAlertShortcut, setInventoryAlertShortcut] = useState(false);
   const [quickEntryDraft, setQuickEntryDraft] = useState<QuickEntryDraft | null>(null);
+  const [sasageTargetItemId, setSasageTargetItemId] = useState<string | null>(null);
 
   const handleSelectTab = (tab: AppTab) => {
     setActiveTab(tab);
@@ -38,6 +40,11 @@ function MainContent() {
     setActiveTab('quick-entry');
   };
 
+  const handleOpenSasageItem = (itemId: string) => {
+    setSasageTargetItemId(itemId);
+    setActiveTab('sasage-studio');
+  };
+
   if (isLoading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC] text-sm font-medium text-slate-600">
@@ -53,6 +60,7 @@ function MainContent() {
           onNavigateTab={handleSelectTab}
           onOpenDealDetail={handleOpenDealDetail}
           onOpenInventoryAlerts={handleOpenInventoryAlerts}
+          onOpenSasageItem={handleOpenSasageItem}
         />
       )}
       {activeTab === 'deals' && (
@@ -71,11 +79,19 @@ function MainContent() {
       {activeTab === 'appraisal' && (
         <AppraisalToolPage onTransferToQuickEntry={handleTransferToQuickEntry} />
       )}
+      {activeTab === 'sasage-studio' && (
+        <SasageStudioPage
+          initialItemId={sasageTargetItemId}
+          onConsumeInitialItemId={() => setSasageTargetItemId(null)}
+          onOpenDealDetail={handleOpenDealDetail}
+        />
+      )}
       {activeTab === 'inventory' && (
         <InventoryBoardPage
           initialAlertOnly={inventoryAlertShortcut}
           onConsumeInitialAlertFlag={() => setInventoryAlertShortcut(false)}
           onOpenDealDetail={handleOpenDealDetail}
+          onOpenSasageItem={handleOpenSasageItem}
         />
       )}
       {activeTab === 'sales-master' && (

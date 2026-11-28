@@ -8,6 +8,7 @@ import {
   List,
   Plus,
   Search,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { useAppData } from '../context/AppDataContext';
@@ -30,6 +31,7 @@ interface InventoryBoardPageProps {
   initialAlertOnly?: boolean;
   onConsumeInitialAlertFlag?: () => void;
   onOpenDealDetail: (dealId: string) => void;
+  onOpenSasageItem?: (itemId: string) => void;
 }
 
 type StatusFilterValue = 'UNSOLD' | 'ALL' | ItemStatus;
@@ -38,6 +40,7 @@ export function InventoryBoardPage({
   initialAlertOnly = false,
   onConsumeInitialAlertFlag,
   onOpenDealDetail,
+  onOpenSasageItem,
 }: InventoryBoardPageProps) {
   const { customers, deals, items, saveItem, deleteItem } = useAppData();
 
@@ -120,7 +123,8 @@ export function InventoryBoardPage({
         );
       })
       .sort((a, b) => {
-        const rank = (lvl: string) => (lvl === 'danger' ? 0 : lvl === 'warning' ? 1 : 2);
+        const rank = (lvl: string) =>
+          lvl === 'danger' ? 0 : lvl === 'warning' ? 1 : lvl === 'caution' ? 2 : 3;
         const diff = rank(a.stagnation.alertLevel) - rank(b.stagnation.alertLevel);
         if (diff !== 0) return diff;
         return b.item.acquiredDate.localeCompare(a.item.acquiredDate);
@@ -349,6 +353,16 @@ export function InventoryBoardPage({
                   </td>
                   <td className="px-4 py-3 text-right">
                     <div className="inline-flex items-center gap-1.5">
+                      {onOpenSasageItem && item.status !== '売却済' && item.status !== '処分・廃棄' && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenSasageItem(item.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold text-[#1E3A8A] hover:bg-blue-50"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          AI出品
+                        </button>
+                      )}
                       {item.status !== '処分・廃棄' && (
                         <button
                           type="button"
@@ -397,9 +411,9 @@ export function InventoryBoardPage({
             <div
               key={item.id}
               className={`flex flex-col justify-between rounded-xl border bg-white p-4 ${
-                stagnation.alertLevel === 'danger'
+                stagnation.alertLevel === 'danger' || stagnation.alertLevel === 'warning'
                   ? 'border-red-200'
-                  : stagnation.alertLevel === 'warning'
+                  : stagnation.alertLevel === 'caution'
                     ? 'border-amber-300'
                     : 'border-slate-200'
               }`}
@@ -445,14 +459,24 @@ export function InventoryBoardPage({
                   </div>
                 </div>
 
-                {(item.storageLocation || item.allocatedBuyPrice !== null) && (
-                  <div className="flex flex-wrap gap-3 text-xs text-slate-600">
+                {(item.storageLocation ||
+                  item.allocatedBuyPrice !== null ||
+                  item.assignee ||
+                  item.shippingSize) && (
+                  <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-slate-600">
                     {item.storageLocation && <span>保管：{item.storageLocation}</span>}
                     {item.allocatedBuyPrice !== null && (
                       <span className="tabular-nums">
                         配賦仕入：{formatYen(item.allocatedBuyPrice)}
                       </span>
                     )}
+                    {item.assignee && (
+                      <span>
+                        担当：{item.assignee}
+                        {typeof item.prepMinutes === 'number' ? `(${item.prepMinutes}分)` : ''}
+                      </span>
+                    )}
+                    {item.shippingSize && <span>配送：{item.shippingSize}</span>}
                   </div>
                 )}
 
@@ -497,6 +521,16 @@ export function InventoryBoardPage({
                 </div>
 
                 <div className="flex items-center gap-2">
+                  {onOpenSasageItem && item.status !== '売却済' && item.status !== '処分・廃棄' && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenSasageItem(item.id)}
+                      className="inline-flex min-h-[40px] items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-[#1E3A8A] hover:bg-blue-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      AI出品
+                    </button>
+                  )}
                   {item.status !== '処分・廃棄' && (
                     <button
                       type="button"

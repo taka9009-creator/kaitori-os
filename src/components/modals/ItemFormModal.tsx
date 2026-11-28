@@ -22,6 +22,7 @@ interface ItemFormModalProps {
   onClose: () => void;
   editingItem?: Item | null;
   defaultDealId?: string | null;
+  onSaved?: (item: Item) => void;
 }
 
 export function ItemFormModal({
@@ -29,6 +30,7 @@ export function ItemFormModal({
   onClose,
   editingItem,
   defaultDealId = null,
+  onSaved,
 }: ItemFormModalProps) {
   const { deals, getCustomerById, saveItem } = useAppData();
 
@@ -90,6 +92,7 @@ export function ItemFormModal({
     setSubmitting(true);
     try {
       const payload: Item = {
+        ...(editingItem ?? {}),
         id: editingItem?.id ?? generateId('item'),
         dealId: dealId || null,
         name: name.trim(),
@@ -105,7 +108,8 @@ export function ItemFormModal({
         acquiredDate: acquiredDate || todayISO(),
         createdAt: editingItem?.createdAt ?? new Date().toISOString(),
       };
-      await saveItem(payload);
+      const saved = await saveItem(payload);
+      onSaved?.(saved);
       onClose();
     } finally {
       setSubmitting(false);

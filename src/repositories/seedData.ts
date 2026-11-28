@@ -1,13 +1,25 @@
-import type {
-  Customer,
-  Deal,
-  FloorPriceItem,
-  Item,
-  KaitoriDataset,
-  MarketingCost,
-  Sale,
+import {
+  DEFAULT_APP_SETTINGS,
+  DEFAULT_SHIPPING_RATES,
+  type AppSettings,
+  type Customer,
+  type Deal,
+  type FloorPriceItem,
+  type Item,
+  type KaitoriDataset,
+  type MarketingCost,
+  type Sale,
 } from '../types/domain';
 import { currentMonthKey, daysAgoISO, daysFromNowISO, toISODate } from '../utils/format';
+
+export function createSeedSettings(now: Date = new Date()): AppSettings {
+  return {
+    ...DEFAULT_APP_SETTINGS,
+    assignees: [...DEFAULT_APP_SETTINGS.assignees],
+    shippingRates: { ...DEFAULT_SHIPPING_RATES },
+    updatedAt: now.toISOString(),
+  };
+}
 
 export function createSeedFloorPrices(now: Date = new Date()): FloorPriceItem[] {
   const nowIso = now.toISOString();
@@ -509,6 +521,12 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       staffInstruction: 'シャッター回数確認済み。レンズカビ曇りなし明記。',
       storageLocation: '倉庫A-カメラ防湿棚',
       acquiredDate: dateDeal1,
+      listedDate: dateDeal1,
+      assignee: '自分',
+      prepMinutes: 14,
+      shippingSize: '80サイズ',
+      estimatedShipping: 950,
+      authenticityStatus: '不要',
       createdAt: nowIso,
     },
     {
@@ -519,12 +537,28 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       unitType: '単品',
       quantityOrWeight: '1本',
       conditionRank: 'A',
-      targetChannel: 'パート出品棚',
+      targetChannel: '自社EC・地域直販',
       status: '出品中',
       allocatedBuyPrice: 12000,
       staffInstruction: '開始28,000円 / 下限22,000円。余りコマ・箱あり。',
       storageLocation: 'パート棚B-03',
       acquiredDate: dateDeal1,
+      listedDate: toISODate(now),
+      assignee: 'パート佐藤',
+      prepMinutes: 11,
+      shippingSize: '宅急便コンパクト',
+      estimatedShipping: 450,
+      authenticityStatus: '確認済(自社)',
+      aiDraft: {
+        title: '【美品】SEIKO セイコー プレザージュ SARX035 自動巻 腕時計 箱付',
+        description:
+          'ご覧いただきありがとうございます。\nセイコー プレザージュ メカニカル自動巻き SARX035 です。\n\n■状態（ランクA）\n風防に目立つ傷はなく、ベゼル・ベルトとも非常に綺麗な状態です。日差・巻き上げとも動作確認済みです。\n■付属品\n純正化粧箱・余りコマ完備。古物商許可店舗にて真贋・動作確認済み。',
+        suggestedCategory: 'アクセサリー・時計 > ブランド腕時計（古物: 時計・宝飾品類）',
+        conditionNote: 'ランクA：ガラス面傷なし、ケース・ブレスに微細な擦れのみ。余りコマ付属。',
+        suggestedPriceMin: 22000,
+        suggestedPriceMax: 28000,
+        generatedAt: nowIso,
+      },
       createdAt: nowIso,
     },
     {
@@ -541,6 +575,9 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       staffInstruction: '動作未確認ジャンク山としてそのまま市場出品。',
       storageLocation: '市場コンテナ2',
       acquiredDate: dateDeal1,
+      listedDate: inCurrentMonthDaysAgo(3, now),
+      assignee: '自分',
+      prepMinutes: 6,
       createdAt: nowIso,
     },
     {
@@ -557,10 +594,13 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       staffInstruction: '金券ショップ業販持ち込み。',
       storageLocation: '金庫',
       acquiredDate: dateDeal1,
+      listedDate: inCurrentMonthDaysAgo(2, now),
+      assignee: '自分',
+      prepMinutes: 4,
       createdAt: nowIso,
     },
 
-    // deal_seed_2 (4 items: 2 sold + 2 >14 days warning)
+    // deal_seed_2 (4 items: 2 sold + 2 >7 days warning)
     {
       id: 'item_seed_5',
       dealId: 'deal_seed_2',
@@ -575,6 +615,11 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       staffInstruction: '通電・回転動作確認済み。ケース汚れ清掃後出品。',
       storageLocation: '倉庫C-工具ラック',
       acquiredDate: dateDeal2,
+      listedDate: daysAgoISO(15, now),
+      assignee: '自分',
+      prepMinutes: 10,
+      shippingSize: '100サイズ',
+      estimatedShipping: 1180,
       createdAt: nowIso,
     },
     {
@@ -607,6 +652,7 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       staffInstruction: '割れ物確認して今週市場へ山出し、または陶器のみ抜く。',
       storageLocation: '第2倉庫パレット下段',
       acquiredDate: dateDeal2,
+      authenticityStatus: '要確認',
       createdAt: nowIso,
     },
     {
@@ -623,6 +669,10 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       staffInstruction: '開始14,800円 / 下限9,800円。回転確認OK・針折れ注意記載。',
       storageLocation: 'パート棚A-08',
       acquiredDate: daysAgoISO(16, now),
+      assignee: 'パート鈴木',
+      shippingSize: '120サイズ',
+      estimatedShipping: 1450,
+      authenticityStatus: '不要',
       createdAt: nowIso,
     },
 
@@ -641,6 +691,11 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       staffInstruction: '次回着物専門市場へ山売り予定。下限3,500円。',
       storageLocation: '着物ラック2',
       acquiredDate: dateDeal3,
+      listedDate: dateDeal3,
+      assignee: 'パート鈴木',
+      prepMinutes: 9,
+      shippingSize: '100サイズ',
+      estimatedShipping: 1180,
       createdAt: nowIso,
     },
     {
@@ -657,6 +712,12 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       staffInstruction: '水漏れ検査24時間OK。銘の拡大写真必須。',
       storageLocation: '倉庫A-骨董棚',
       acquiredDate: dateDeal3,
+      listedDate: inCurrentMonthDaysAgo(2, now),
+      assignee: '自分',
+      prepMinutes: 15,
+      shippingSize: '80サイズ',
+      estimatedShipping: 950,
+      authenticityStatus: '確認済(自社)',
       createdAt: nowIso,
     },
     {
@@ -672,7 +733,7 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       allocatedBuyPrice: 2000,
       staffInstruction: '箱から出して圧縮袋まとめ出品（開始2,980円×3セット）。',
       storageLocation: 'パート棚C-01',
-      acquiredDate: dateDeal3,
+      acquiredDate: daysAgoISO(5, now), // 3日超・注意テスト用
       createdAt: nowIso,
     },
 
@@ -691,6 +752,22 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       staffInstruction: '開始64,000円 / 下限52,000円。売れなければ来週市場流し。',
       storageLocation: '鍵付キャビネット1',
       acquiredDate: dateDeal4,
+      listedDate: daysAgoISO(35, now), // 出品30日超・値下げ/市場流し検討アラート
+      assignee: '自分',
+      prepMinutes: 18,
+      shippingSize: '80サイズ',
+      estimatedShipping: 950,
+      authenticityStatus: '確認済(自社)',
+      aiDraft: {
+        title: '【真贋済】LOUIS VUITTON スピーディ30 モノグラム ボストンバッグ',
+        description:
+          'ルイ・ヴィトンの定番ハンドバッグ「スピーディ30」です。\nヌメ革に経年アメ色変化・軽微な角スレがございますが、ファスナー開閉良好でベタつきはありません。\n古物商許可店舗にてシリアル・真贋確認済みです。',
+        suggestedCategory: 'ファッション > ブランドバッグ > ボストンバッグ（古物: 皮革・ゴム製品類）',
+        conditionNote: 'ヌメ革ヤケ・持ち手黒ずみ小。内側シミ軽微。南京錠欠品。',
+        suggestedPriceMin: 52000,
+        suggestedPriceMax: 64000,
+        generatedAt: nowIso,
+      },
       createdAt: nowIso,
     },
     {
@@ -707,6 +784,12 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       staffInstruction: '開始42,800円 / 下限36,000円。アクティベーションロック解除済。',
       storageLocation: 'パート棚A-02',
       acquiredDate: daysAgoISO(33, now),
+      listedDate: daysAgoISO(32, now), // 出品30日超・値下げ/市場流し検討アラート
+      assignee: 'パート佐藤',
+      prepMinutes: 9,
+      shippingSize: '宅急便コンパクト',
+      estimatedShipping: 450,
+      authenticityStatus: '不要',
       createdAt: nowIso,
     },
     {
@@ -723,6 +806,11 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       staffInstruction: 'メルカリShopsへおまとめ出品。',
       storageLocation: '出荷済',
       acquiredDate: dateDeal4,
+      listedDate: daysAgoISO(30, now),
+      assignee: 'パート鈴木',
+      prepMinutes: 8,
+      shippingSize: '100サイズ',
+      estimatedShipping: 1180,
       createdAt: nowIso,
     },
 
@@ -740,7 +828,7 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       allocatedBuyPrice: null,
       staffInstruction: '月末にトラックで浜屋へ一括搬入予定。被覆線と銅パイプ分別済み。',
       storageLocation: '屋外ヤードフレコン袋2',
-      acquiredDate: inCurrentMonthDaysAgo(4, now),
+      acquiredDate: daysAgoISO(2, now),
       createdAt: nowIso,
     },
   ];
@@ -854,7 +942,7 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
   ];
 
   return {
-    version: 3,
+    version: 4,
     exportedAt: nowIso,
     customers,
     deals,
@@ -862,5 +950,6 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
     sales,
     floorPrices: createSeedFloorPrices(now),
     marketingCosts: createSeedMarketingCosts(now),
+    settings: createSeedSettings(now),
   };
 }

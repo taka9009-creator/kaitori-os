@@ -19,6 +19,7 @@ const ITEM_STATUS_STYLE: Record<ItemStatus, string> = {
 
 const TARGET_CHANNEL_STYLE: Record<TargetChannel, string> = {
   ネット単品: 'border-blue-200 bg-blue-50/70 text-[#1E3A8A]',
+  '自社EC・地域直販': 'border-blue-300 bg-blue-50 text-[#1E3A8A]',
   市場山売り: 'border-slate-300 bg-slate-50 text-slate-800',
   '浜屋・スクラップ': 'border-slate-300 bg-slate-100 text-slate-800',
   業販: 'border-slate-300 bg-slate-50 text-slate-700',
@@ -61,6 +62,13 @@ export function StagnationBadge({ info }: { info: StagnationInfo }) {
   if (info.alertLevel === 'danger') {
     return (
       <span className="inline-flex items-center rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-xs font-semibold text-red-700">
+        {info.label}
+      </span>
+    );
+  }
+  if (info.alertLevel === 'warning') {
+    return (
+      <span className="inline-flex items-center rounded-md border border-red-200 bg-amber-50 px-2 py-0.5 text-xs font-semibold text-red-700">
         {info.label}
       </span>
     );

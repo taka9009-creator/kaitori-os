@@ -1,31 +1,38 @@
 import {
   ACQUISITION_CHANNELS,
   ACTUAL_CHANNELS,
+  AUTHENTICITY_STATUSES,
   CONDITION_RANKS,
   CUSTOMER_ATTRIBUTES,
   CUSTOMER_TYPES,
   DEAL_STATUSES,
   DEAL_TYPES,
+  DEFAULT_APP_SETTINGS,
+  DEFAULT_SHIPPING_RATES,
   FLOOR_PRICE_CATEGORIES,
   FLOOR_PRICE_UNIT_TYPES,
   ITEM_STATUSES,
   KOBUTSU_CATEGORIES,
   OWNERSHIP_TYPES,
+  SHIPPING_SIZE_KEYS,
   TARGET_CHANNELS,
   UNIT_TYPES,
+  type AppSettings,
   type Customer,
   type Deal,
   type FloorPriceItem,
   type Item,
+  type ItemAiDraft,
   type KaitoriDataset,
   type MarketingCost,
   type Sale,
 } from '../types/domain';
-import { daysFromNowISO } from '../utils/format';
+import { daysAgoISO, daysFromNowISO, toISODate } from '../utils/format';
 import {
   createSeedDataset,
   createSeedFloorPrices,
   createSeedMarketingCosts,
+  createSeedSettings,
 } from './seedData';
 import type { IKaitoriRepository } from './types';
 
@@ -34,7 +41,7 @@ const INITIALIZED_STORAGE_KEY = 'kaitori_os_v1_initialized';
 
 function emptyDataset(): KaitoriDataset {
   return {
-    version: 3,
+    version: 4,
     exportedAt: new Date().toISOString(),
     customers: [],
     deals: [],
@@ -42,6 +49,7 @@ function emptyDataset(): KaitoriDataset {
     sales: [],
     floorPrices: [],
     marketingCosts: [],
+    settings: createSeedSettings(),
   };
 }
 
@@ -139,7 +147,45 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
         ? null
         : asNonNegativeInt(rawAlloc);
 
-    return {
+    const listedDate =
+      typeof it.listedDate === 'string' && it.listedDate.trim()
+        ? it.listedDate.trim()
+        : undefined;
+    const assignee =
+      typeof it.assignee === 'string' && it.assignee.trim() ? it.assignee.trim() : undefined;
+    const prepMinutes =
+      typeof it.prepMinutes === 'number' && Number.isFinite(it.prepMinutes)
+        ? Math.max(0, Math.round(it.prepMinutes * 10) / 10)
+        : undefined;
+    const shippingSize =
+      typeof it.shippingSize === 'string' && it.shippingSize.trim()
+        ? it.shippingSize.trim()
+        : undefined;
+    const estimatedShipping =
+      typeof it.estimatedShipping === 'number' && Number.isFinite(it.estimatedShipping)
+        ? Math.max(0, Math.round(it.estimatedShipping))
+        : undefined;
+    const authenticityStatus =
+      typeof it.authenticityStatus === 'string' &&
+      (AUTHENTICITY_STATUSES as readonly string[]).includes(it.authenticityStatus)
+        ? (it.authenticityStatus as Item['authenticityStatus'])
+        : undefined;
+
+    let aiDraft: ItemAiDraft | undefined;
+    if (it.aiDraft && typeof it.aiDraft === 'object') {
+      const d = it.aiDraft as Record<string, unknown>;
+      aiDraft = {
+        title: asString(d.title),
+        description: asString(d.description),
+        suggestedCategory: asString(d.suggestedCategory),
+        conditionNote: asString(d.conditionNote),
+        suggestedPriceMin: asNonNegativeInt(d.suggestedPriceMin),
+        suggestedPriceMax: asNonNegativeInt(d.suggestedPriceMax),
+        generatedAt: asString(d.generatedAt, nowIso),
+      };
+    }
+
+    const base: Item = {
       id: asNonEmptyString(it.id, 'item.id'),
       dealId: typeof it.dealId === 'string' && it.dealId.trim() ? it.dealId.trim() : null,
       name: asNonEmptyString(it.name, 'item.name'),
@@ -155,6 +201,16 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
       acquiredDate: asNonEmptyString(it.acquiredDate, 'item.acquiredDate'),
       createdAt: asString(it.createdAt, nowIso),
     };
+
+    if (listedDate !== undefined) base.listedDate = listedDate;
+    if (assignee !== undefined) base.assignee = assignee;
+    if (prepMinutes !== undefined) base.prepMinutes = prepMinutes;
+    if (shippingSize !== undefined) base.shippingSize = shippingSize;
+    if (estimatedShipping !== undefined) base.estimatedShipping = estimatedShipping;
+    if (authenticityStatus !== undefined) base.authenticityStatus = authenticityStatus;
+    if (aiDraft !== undefined) base.aiDraft = aiDraft;
+
+    return base;
   });
 
   const sales: Sale[] = obj.sales.map((entry) => {
@@ -204,8 +260,41 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
       })
     : [];
 
+  const rawSettings =
+    obj.settings && typeof obj.settings === 'object'
+      ? (obj.settings as Record<string, unknown>)
+      : null;
+
+  const rawRates =
+    rawSettings?.shippingRates && typeof rawSettings.shippingRates === 'object'
+      ? (rawSettings.shippingRates as Record<string, unknown>)
+      : {};
+
+  const shippingRates = { ...DEFAULT_SHIPPING_RATES };
+  for (const key of SHIPPING_SIZE_KEYS) {
+    if (rawRates[key] !== undefined) {
+      shippingRates[key] = asNonNegativeInt(rawRates[key]);
+    }
+  }
+
+  const assignees = Array.isArray(rawSettings?.assignees)
+    ? rawSettings.assignees
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .map((v) => v.trim())
+    : [...DEFAULT_APP_SETTINGS.assignees];
+
+  const settings: AppSettings = {
+    hourlyWage:
+      rawSettings?.hourlyWage !== undefined
+        ? Math.max(0, asNonNegativeInt(rawSettings.hourlyWage))
+        : DEFAULT_APP_SETTINGS.hourlyWage,
+    assignees: assignees.length > 0 ? assignees : [...DEFAULT_APP_SETTINGS.assignees],
+    shippingRates,
+    updatedAt: asString(rawSettings?.updatedAt, nowIso),
+  };
+
   return {
-    version: typeof obj.version === 'number' ? obj.version : 3,
+    version: typeof obj.version === 'number' ? obj.version : 4,
     exportedAt: asString(obj.exportedAt, nowIso),
     customers,
     deals,
@@ -213,6 +302,7 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
     sales,
     floorPrices,
     marketingCosts,
+    settings,
   };
 }
 
@@ -244,7 +334,7 @@ export class LocalStorageRepository implements IKaitoriRepository {
   private writeRaw(dataset: KaitoriDataset): KaitoriDataset {
     const updated: KaitoriDataset = {
       ...dataset,
-      version: 3,
+      version: 4,
       exportedAt: new Date().toISOString(),
     };
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -266,6 +356,7 @@ export class LocalStorageRepository implements IKaitoriRepository {
     const rawStr = window.localStorage.getItem(DATA_STORAGE_KEY);
     let hasFloorPricesArray = false;
     let hasMarketingCostsArray = false;
+    let hasSettingsObject = false;
     if (rawStr) {
       try {
         const parsedRaw = JSON.parse(rawStr);
@@ -275,9 +366,16 @@ export class LocalStorageRepository implements IKaitoriRepository {
         hasMarketingCostsArray = Boolean(
           parsedRaw && typeof parsedRaw === 'object' && Array.isArray(parsedRaw.marketingCosts),
         );
+        hasSettingsObject = Boolean(
+          parsedRaw &&
+            typeof parsedRaw === 'object' &&
+            parsedRaw.settings &&
+            typeof parsedRaw.settings === 'object',
+        );
       } catch {
         hasFloorPricesArray = false;
         hasMarketingCostsArray = false;
+        hasSettingsObject = false;
       }
     }
 
@@ -303,6 +401,40 @@ export class LocalStorageRepository implements IKaitoriRepository {
               ? { ...c, nextFollowUpDate: defaultFollowUps[c.id] }
               : c,
           ),
+        };
+        changed = true;
+      }
+      if (!hasSettingsObject) {
+        const nowDate = new Date();
+        const defaultSasageSeedMeta: Record<string, Partial<Item>> = {
+          item_seed_1: { listedDate: next.items.find((i) => i.id === 'item_seed_1')?.acquiredDate, assignee: '自分', prepMinutes: 14, shippingSize: '80サイズ', estimatedShipping: 950, authenticityStatus: '不要' },
+          item_seed_2: { listedDate: toISODate(nowDate), assignee: 'パート佐藤', prepMinutes: 11, shippingSize: '宅急便コンパクト', estimatedShipping: 450, authenticityStatus: '確認済(自社)' },
+          item_seed_3: { assignee: '自分', prepMinutes: 6 },
+          item_seed_4: { assignee: '自分', prepMinutes: 4 },
+          item_seed_5: { listedDate: daysAgoISO(15, nowDate), assignee: '自分', prepMinutes: 10, shippingSize: '100サイズ', estimatedShipping: 1180 },
+          item_seed_8: { assignee: 'パート鈴木', shippingSize: '120サイズ', estimatedShipping: 1450 },
+          item_seed_9: { assignee: 'パート鈴木', prepMinutes: 9, shippingSize: '100サイズ', estimatedShipping: 1180 },
+          item_seed_10: { assignee: '自分', prepMinutes: 15, shippingSize: '80サイズ', estimatedShipping: 950, authenticityStatus: '確認済(自社)' },
+          item_seed_12: { listedDate: daysAgoISO(35, nowDate), assignee: '自分', prepMinutes: 18, shippingSize: '80サイズ', estimatedShipping: 950, authenticityStatus: '確認済(自社)' },
+          item_seed_13: { listedDate: daysAgoISO(32, nowDate), assignee: 'パート佐藤', prepMinutes: 9, shippingSize: '宅急便コンパクト', estimatedShipping: 450, authenticityStatus: '不要' },
+          item_seed_14: { assignee: 'パート鈴木', prepMinutes: 8, shippingSize: '100サイズ', estimatedShipping: 1180 },
+        };
+        next = {
+          ...next,
+          settings: createSeedSettings(nowDate),
+          items: next.items.map((item) => {
+            const meta = defaultSasageSeedMeta[item.id];
+            if (!meta) return item;
+            return {
+              ...item,
+              listedDate: item.listedDate ?? meta.listedDate,
+              assignee: item.assignee ?? meta.assignee,
+              prepMinutes: item.prepMinutes ?? meta.prepMinutes,
+              shippingSize: item.shippingSize ?? meta.shippingSize,
+              estimatedShipping: item.estimatedShipping ?? meta.estimatedShipping,
+              authenticityStatus: item.authenticityStatus ?? meta.authenticityStatus,
+            };
+          }),
         };
         changed = true;
       }
@@ -446,6 +578,22 @@ export class LocalStorageRepository implements IKaitoriRepository {
     const data = await this.getAll();
     data.marketingCosts = data.marketingCosts.filter((mc) => mc.id !== id);
     this.writeRaw(data);
+  }
+
+  async getSettings(): Promise<AppSettings> {
+    const data = await this.getAll();
+    return data.settings ?? createSeedSettings();
+  }
+
+  async saveSettings(settings: AppSettings): Promise<AppSettings> {
+    const data = await this.getAll();
+    const updated: AppSettings = {
+      ...settings,
+      updatedAt: new Date().toISOString(),
+    };
+    data.settings = updated;
+    this.writeRaw(data);
+    return updated;
   }
 
   async replaceAll(dataset: KaitoriDataset): Promise<KaitoriDataset> {

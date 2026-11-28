@@ -1,6 +1,6 @@
-import type { Customer, Deal, Item, Sale } from '../types/domain';
+import type { ConditionRank, Customer, Deal, Item, Sale } from '../types/domain';
 import { calculateDealFinancials, calculateStagnation } from './calculations';
-import { todayISO } from './format';
+import { normalizeNumericString, todayISO } from './format';
 
 /**
  * RFC 4180 に従いCSVセル値をエスケープする。
@@ -597,5 +597,87 @@ export function buildInventoryValuationCsv({
     itemCount: sortableRows.length,
     totalAllocatedBuyPrice,
     alertCount,
+  };
+}
+
+// =============================================================================
+// 4. 自社EC / Googleビジネスプロフィール掲載用CSV
+// =============================================================================
+
+export const EC_GBP_LISTING_HEADERS = [
+  '商品名',
+  '説明文',
+  '価格',
+  'カテゴリ',
+  '状態',
+  '在庫ステータス',
+] as const;
+
+const RANK_CONDITION_LABELS: Record<ConditionRank, string> = {
+  S: '未使用に近い',
+  A: '目立った傷や汚れなし',
+  B: 'やや傷や汚れあり',
+  C: '傷や汚れあり',
+  D: '全体的に状態が悪い',
+  E: 'ジャンク・現状品',
+};
+
+function extractSuggestedPriceFromMemo(text: string): number | '' {
+  if (!text) return '';
+  const match = /(?:開始|想定|売価|希望)[^\d０-９]{0,4}([0-9０-９,，]+)円?/.exec(text);
+  if (!match) return '';
+  const num = Number(normalizeNumericString(match[1]));
+  return Number.isFinite(num) && num > 0 ? Math.round(num) : '';
+}
+
+export interface EcGbpListingCsvOptions {
+  items: Item[];
+  includePreparation?: boolean;
+}
+
+export interface EcGbpListingCsvResult {
+  csv: string;
+  rowCount: number;
+}
+
+/**
+ * 出品中（オプションで出品準備中含む）の商品を、自社EC / Googleビジネスプロフィール商品掲載用の
+ * UTF-8 BOM付きCSVとして出力する。
+ */
+export function buildEcGbpListingCsv({
+  items,
+  includePreparation = false,
+}: EcGbpListingCsvOptions): EcGbpListingCsvResult {
+  const targetItems = items
+    .filter((item) =>
+      includePreparation
+        ? item.status === '出品中' || item.status === '出品準備中'
+        : item.status === '出品中',
+    )
+    .sort((a, b) => (b.listedDate || b.acquiredDate).localeCompare(a.listedDate || a.acquiredDate));
+
+  const rows = targetItems.map((item) => {
+    const title = item.aiDraft?.title?.trim() || item.name;
+    const description =
+      item.aiDraft?.description?.trim() ||
+      item.staffInstruction?.trim() ||
+      `${item.name}（${item.quantityOrWeight}）`;
+    const priceCell =
+      item.aiDraft?.suggestedPriceMax ||
+      item.aiDraft?.suggestedPriceMin ||
+      extractSuggestedPriceFromMemo(item.staffInstruction);
+    const category = item.aiDraft?.suggestedCategory?.trim() || item.kobutsuCategory;
+    const rankLabel = `ランク${item.conditionRank}（${RANK_CONDITION_LABELS[item.conditionRank]}）`;
+    const conditionText = item.aiDraft?.conditionNote?.trim()
+      ? `${rankLabel} / ${item.aiDraft.conditionNote.replace(/\s+/g, ' ').slice(0, 80)}`
+      : rankLabel;
+    const stockStatus = item.status === '出品中' ? '在庫あり' : '出品準備中';
+
+    return [title, description, priceCell, category, conditionText, stockStatus];
+  });
+
+  return {
+    csv: buildBomCsv(EC_GBP_LISTING_HEADERS, rows),
+    rowCount: rows.length,
   };
 }
