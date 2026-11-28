@@ -1,0 +1,489 @@
+import {
+  ACQUISITION_CHANNELS,
+  ACTUAL_CHANNELS,
+  CONDITION_RANKS,
+  CUSTOMER_ATTRIBUTES,
+  CUSTOMER_TYPES,
+  DEAL_STATUSES,
+  DEAL_TYPES,
+  FLOOR_PRICE_CATEGORIES,
+  FLOOR_PRICE_UNIT_TYPES,
+  ITEM_STATUSES,
+  KOBUTSU_CATEGORIES,
+  OWNERSHIP_TYPES,
+  TARGET_CHANNELS,
+  UNIT_TYPES,
+  type Customer,
+  type Deal,
+  type FloorPriceItem,
+  type Item,
+  type KaitoriDataset,
+  type MarketingCost,
+  type Sale,
+} from '../types/domain';
+import { daysFromNowISO } from '../utils/format';
+import {
+  createSeedDataset,
+  createSeedFloorPrices,
+  createSeedMarketingCosts,
+} from './seedData';
+import type { IKaitoriRepository } from './types';
+
+const DATA_STORAGE_KEY = 'kaitori_os_v1_data';
+const INITIALIZED_STORAGE_KEY = 'kaitori_os_v1_initialized';
+
+function emptyDataset(): KaitoriDataset {
+  return {
+    version: 3,
+    exportedAt: new Date().toISOString(),
+    customers: [],
+    deals: [],
+    items: [],
+    sales: [],
+    floorPrices: [],
+    marketingCosts: [],
+  };
+}
+
+function asNonEmptyString(value: unknown, fieldName: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`インポートデータ不正: 必須文字列「${fieldName}」が不足しています。`);
+  }
+  return value.trim();
+}
+
+function asString(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function asNonNegativeInt(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(0, Math.round(num));
+}
+
+function pickOne<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
+  return typeof value === 'string' && (allowed as readonly string[]).includes(value)
+    ? (value as T)
+    : fallback;
+}
+
+function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('JSONデータの形式が正しくありません（オブジェクトが必要です）。');
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    !Array.isArray(obj.customers) ||
+    !Array.isArray(obj.deals) ||
+    !Array.isArray(obj.items) ||
+    !Array.isArray(obj.sales)
+  ) {
+    throw new Error(
+      'JSONデータに必要な配列（customers, deals, items, sales）のいずれかが欠落しています。',
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+
+  const customers: Customer[] = obj.customers.map((entry) => {
+    const c = (entry ?? {}) as Record<string, unknown>;
+    return {
+      id: asNonEmptyString(c.id, 'customer.id'),
+      name: asNonEmptyString(c.name, 'customer.name'),
+      type: pickOne(c.type, CUSTOMER_TYPES, '個人'),
+      channel: pickOne(c.channel, ACQUISITION_CHANNELS, 'チラシ'),
+      attribute: pickOne(c.attribute, CUSTOMER_ATTRIBUTES, '優良リピーター'),
+      phone: asString(c.phone),
+      area: asString(c.area),
+      futureMemo: asString(c.futureMemo),
+      nextFollowUpDate:
+        typeof c.nextFollowUpDate === 'string' && c.nextFollowUpDate.trim()
+          ? c.nextFollowUpDate.trim()
+          : null,
+      createdAt: asString(c.createdAt, nowIso),
+    };
+  });
+
+  const deals: Deal[] = obj.deals.map((entry) => {
+    const d = (entry ?? {}) as Record<string, unknown>;
+    const comp = (d.compliance && typeof d.compliance === 'object'
+      ? d.compliance
+      : {}) as Record<string, unknown>;
+    return {
+      id: asNonEmptyString(d.id, 'deal.id'),
+      customerId: asNonEmptyString(d.customerId, 'deal.customerId'),
+      dealDate: asNonEmptyString(d.dealDate, 'deal.dealDate'),
+      status: pickOne(d.status, DEAL_STATUSES, '成約'),
+      dealType: pickOne(d.dealType, DEAL_TYPES, '通常出張'),
+      slipNo: asString(d.slipNo),
+      totalBuyPrice: asNonNegativeInt(d.totalBuyPrice),
+      travelCost: asNonNegativeInt(d.travelCost),
+      otherExpense: asNonNegativeInt(d.otherExpense),
+      referralIncome: asNonNegativeInt(d.referralIncome),
+      compliance: {
+        coolingOffChecked: Boolean(comp.coolingOffChecked),
+        idVerified: Boolean(comp.idVerified),
+        ownershipType: pickOne(comp.ownershipType, OWNERSHIP_TYPES, '本人'),
+        memo: asString(comp.memo),
+      },
+      createdAt: asString(d.createdAt, nowIso),
+    };
+  });
+
+  const items: Item[] = obj.items.map((entry) => {
+    const it = (entry ?? {}) as Record<string, unknown>;
+    const rawAlloc = it.allocatedBuyPrice;
+    const allocatedBuyPrice =
+      rawAlloc === null || rawAlloc === undefined || rawAlloc === ''
+        ? null
+        : asNonNegativeInt(rawAlloc);
+
+    return {
+      id: asNonEmptyString(it.id, 'item.id'),
+      dealId: typeof it.dealId === 'string' && it.dealId.trim() ? it.dealId.trim() : null,
+      name: asNonEmptyString(it.name, 'item.name'),
+      kobutsuCategory: pickOne(it.kobutsuCategory, KOBUTSU_CATEGORIES, '道具類'),
+      unitType: pickOne(it.unitType, UNIT_TYPES, '単品'),
+      quantityOrWeight: asString(it.quantityOrWeight, '1点'),
+      conditionRank: pickOne(it.conditionRank, CONDITION_RANKS, 'C'),
+      targetChannel: pickOne(it.targetChannel, TARGET_CHANNELS, 'ネット単品'),
+      status: pickOne(it.status, ITEM_STATUSES, '未仕分け'),
+      allocatedBuyPrice,
+      staffInstruction: asString(it.staffInstruction),
+      storageLocation: asString(it.storageLocation),
+      acquiredDate: asNonEmptyString(it.acquiredDate, 'item.acquiredDate'),
+      createdAt: asString(it.createdAt, nowIso),
+    };
+  });
+
+  const sales: Sale[] = obj.sales.map((entry) => {
+    const s = (entry ?? {}) as Record<string, unknown>;
+    return {
+      id: asNonEmptyString(s.id, 'sale.id'),
+      itemId: typeof s.itemId === 'string' && s.itemId.trim() ? s.itemId.trim() : null,
+      dealId: typeof s.dealId === 'string' && s.dealId.trim() ? s.dealId.trim() : null,
+      soldDate: asNonEmptyString(s.soldDate, 'sale.soldDate'),
+      actualChannel: pickOne(s.actualChannel, ACTUAL_CHANNELS, 'その他'),
+      salePrice: asNonNegativeInt(s.salePrice),
+      fee: asNonNegativeInt(s.fee),
+      shippingCost: asNonNegativeInt(s.shippingCost),
+      transactionId: asString(s.transactionId),
+      note: asString(s.note),
+      createdAt: asString(s.createdAt, nowIso),
+    };
+  });
+
+  const floorPrices: FloorPriceItem[] = Array.isArray(obj.floorPrices)
+    ? obj.floorPrices.map((entry) => {
+        const fp = (entry ?? {}) as Record<string, unknown>;
+        return {
+          id: asNonEmptyString(fp.id, 'floorPrice.id'),
+          name: asNonEmptyString(fp.name, 'floorPrice.name'),
+          category: pickOne(fp.category, FLOOR_PRICE_CATEGORIES, 'その他'),
+          destination: asString(fp.destination, '浜屋'),
+          unitType: pickOne(fp.unitType, FLOOR_PRICE_UNIT_TYPES, '個'),
+          unitPrice: asNonNegativeInt(fp.unitPrice),
+          conditionNote: asString(fp.conditionNote),
+          updatedAt: asString(fp.updatedAt, nowIso),
+        };
+      })
+    : [];
+
+  const marketingCosts: MarketingCost[] = Array.isArray(obj.marketingCosts)
+    ? obj.marketingCosts.map((entry) => {
+        const mc = (entry ?? {}) as Record<string, unknown>;
+        return {
+          id: asNonEmptyString(mc.id, 'marketingCost.id'),
+          monthKey: asNonEmptyString(mc.monthKey, 'marketingCost.monthKey'),
+          channel: pickOne(mc.channel, ACQUISITION_CHANNELS, 'チラシ'),
+          cost: asNonNegativeInt(mc.cost),
+          note: asString(mc.note),
+          updatedAt: asString(mc.updatedAt, nowIso),
+        };
+      })
+    : [];
+
+  return {
+    version: typeof obj.version === 'number' ? obj.version : 3,
+    exportedAt: asString(obj.exportedAt, nowIso),
+    customers,
+    deals,
+    items,
+    sales,
+    floorPrices,
+    marketingCosts,
+  };
+}
+
+function upsertById<T extends { id: string }>(list: T[], entity: T): T[] {
+  const index = list.findIndex((item) => item.id === entity.id);
+  if (index === -1) {
+    return [entity, ...list];
+  }
+  const next = [...list];
+  next[index] = entity;
+  return next;
+}
+
+export class LocalStorageRepository implements IKaitoriRepository {
+  private readRaw(): KaitoriDataset | null {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return null;
+    }
+    const raw = window.localStorage.getItem(DATA_STORAGE_KEY);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return validateAndNormalizeDataset(parsed);
+    } catch {
+      return null;
+    }
+  }
+
+  private writeRaw(dataset: KaitoriDataset): KaitoriDataset {
+    const updated: KaitoriDataset = {
+      ...dataset,
+      version: 3,
+      exportedAt: new Date().toISOString(),
+    };
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(DATA_STORAGE_KEY, JSON.stringify(updated));
+      window.localStorage.setItem(INITIALIZED_STORAGE_KEY, 'true');
+    }
+    return updated;
+  }
+
+  async getAll(): Promise<KaitoriDataset> {
+    return this.readRaw() ?? emptyDataset();
+  }
+
+  async seedInitialDataIfNeeded(): Promise<KaitoriDataset> {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return createSeedDataset();
+    }
+    const alreadyInitialized = window.localStorage.getItem(INITIALIZED_STORAGE_KEY) === 'true';
+    const rawStr = window.localStorage.getItem(DATA_STORAGE_KEY);
+    let hasFloorPricesArray = false;
+    let hasMarketingCostsArray = false;
+    if (rawStr) {
+      try {
+        const parsedRaw = JSON.parse(rawStr);
+        hasFloorPricesArray = Boolean(
+          parsedRaw && typeof parsedRaw === 'object' && Array.isArray(parsedRaw.floorPrices),
+        );
+        hasMarketingCostsArray = Boolean(
+          parsedRaw && typeof parsedRaw === 'object' && Array.isArray(parsedRaw.marketingCosts),
+        );
+      } catch {
+        hasFloorPricesArray = false;
+        hasMarketingCostsArray = false;
+      }
+    }
+
+    const migrateExisting = (dataset: KaitoriDataset): KaitoriDataset => {
+      let changed = false;
+      let next = dataset;
+      if (!hasFloorPricesArray) {
+        next = { ...next, floorPrices: createSeedFloorPrices() };
+        changed = true;
+      }
+      if (!hasMarketingCostsArray) {
+        const defaultFollowUps: Record<string, string> = {
+          cust_seed_1: daysFromNowISO(4),
+          cust_seed_2: daysFromNowISO(0),
+          cust_seed_3: daysFromNowISO(-2),
+          cust_seed_4: daysFromNowISO(45),
+        };
+        next = {
+          ...next,
+          marketingCosts: createSeedMarketingCosts(),
+          customers: next.customers.map((c) =>
+            !c.nextFollowUpDate && defaultFollowUps[c.id]
+              ? { ...c, nextFollowUpDate: defaultFollowUps[c.id] }
+              : c,
+          ),
+        };
+        changed = true;
+      }
+      return changed ? this.writeRaw(next) : next;
+    };
+
+    const existing = this.readRaw();
+    if (alreadyInitialized) {
+      return existing ? migrateExisting(existing) : emptyDataset();
+    }
+    if (existing) {
+      window.localStorage.setItem(INITIALIZED_STORAGE_KEY, 'true');
+      return migrateExisting(existing);
+    }
+    const seed = createSeedDataset();
+    return this.writeRaw(seed);
+  }
+
+  async listCustomers(): Promise<Customer[]> {
+    return (await this.getAll()).customers;
+  }
+
+  async saveCustomer(customer: Customer): Promise<Customer> {
+    const data = await this.getAll();
+    data.customers = upsertById(data.customers, customer);
+    this.writeRaw(data);
+    return customer;
+  }
+
+  async deleteCustomer(id: string): Promise<void> {
+    const data = await this.getAll();
+    data.customers = data.customers.filter((c) => c.id !== id);
+    this.writeRaw(data);
+  }
+
+  async listDeals(): Promise<Deal[]> {
+    return (await this.getAll()).deals;
+  }
+
+  async saveDeal(deal: Deal): Promise<Deal> {
+    const data = await this.getAll();
+    data.deals = upsertById(data.deals, deal);
+    this.writeRaw(data);
+    return deal;
+  }
+
+  async deleteDeal(id: string): Promise<void> {
+    const data = await this.getAll();
+    data.deals = data.deals.filter((d) => d.id !== id);
+    data.items = data.items.filter((i) => i.dealId !== id);
+    data.sales = data.sales.filter((s) => s.dealId !== id);
+    this.writeRaw(data);
+  }
+
+  async listItems(): Promise<Item[]> {
+    return (await this.getAll()).items;
+  }
+
+  async saveItem(item: Item): Promise<Item> {
+    const data = await this.getAll();
+    data.items = upsertById(data.items, item);
+    this.writeRaw(data);
+    return item;
+  }
+
+  async saveItemsBulk(itemsToSave: Item[]): Promise<Item[]> {
+    const data = await this.getAll();
+    let nextItems = [...data.items];
+    for (const item of itemsToSave) {
+      nextItems = upsertById(nextItems, item);
+    }
+    data.items = nextItems;
+    this.writeRaw(data);
+    return itemsToSave;
+  }
+
+  async deleteItem(id: string): Promise<void> {
+    const data = await this.getAll();
+    data.items = data.items.filter((i) => i.id !== id);
+    data.sales = data.sales.filter((s) => s.itemId !== id);
+    this.writeRaw(data);
+  }
+
+  async listSales(): Promise<Sale[]> {
+    return (await this.getAll()).sales;
+  }
+
+  async saveSale(sale: Sale): Promise<Sale> {
+    const data = await this.getAll();
+    data.sales = upsertById(data.sales, sale);
+    this.writeRaw(data);
+    return sale;
+  }
+
+  async deleteSale(id: string): Promise<void> {
+    const data = await this.getAll();
+    data.sales = data.sales.filter((s) => s.id !== id);
+    this.writeRaw(data);
+  }
+
+  async listFloorPrices(): Promise<FloorPriceItem[]> {
+    return (await this.getAll()).floorPrices;
+  }
+
+  async saveFloorPrice(item: FloorPriceItem): Promise<FloorPriceItem> {
+    const data = await this.getAll();
+    data.floorPrices = upsertById(data.floorPrices, item);
+    this.writeRaw(data);
+    return item;
+  }
+
+  async deleteFloorPrice(id: string): Promise<void> {
+    const data = await this.getAll();
+    data.floorPrices = data.floorPrices.filter((fp) => fp.id !== id);
+    this.writeRaw(data);
+  }
+
+  async listMarketingCosts(): Promise<MarketingCost[]> {
+    return (await this.getAll()).marketingCosts;
+  }
+
+  async saveMarketingCost(cost: MarketingCost): Promise<MarketingCost> {
+    const data = await this.getAll();
+    data.marketingCosts = upsertById(data.marketingCosts, cost);
+    this.writeRaw(data);
+    return cost;
+  }
+
+  async saveMarketingCostsBulk(costs: MarketingCost[]): Promise<MarketingCost[]> {
+    const data = await this.getAll();
+    let nextCosts = [...data.marketingCosts];
+    for (const c of costs) {
+      nextCosts = upsertById(nextCosts, c);
+    }
+    data.marketingCosts = nextCosts;
+    this.writeRaw(data);
+    return costs;
+  }
+
+  async deleteMarketingCost(id: string): Promise<void> {
+    const data = await this.getAll();
+    data.marketingCosts = data.marketingCosts.filter((mc) => mc.id !== id);
+    this.writeRaw(data);
+  }
+
+  async replaceAll(dataset: KaitoriDataset): Promise<KaitoriDataset> {
+    const validated = validateAndNormalizeDataset(dataset);
+    return this.writeRaw(validated);
+  }
+
+  async resetToSeed(): Promise<KaitoriDataset> {
+    const seed = createSeedDataset();
+    return this.writeRaw(seed);
+  }
+
+  async clearAll(): Promise<KaitoriDataset> {
+    return this.writeRaw(emptyDataset());
+  }
+
+  async exportJson(): Promise<string> {
+    const data = await this.getAll();
+    return JSON.stringify(
+      {
+        ...data,
+        exportedAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    );
+  }
+
+  async importJson(rawJson: string): Promise<KaitoriDataset> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      throw new Error('JSONファイルの構文エラーです。正しいバックアップJSONを選択してください。');
+    }
+    const validated = validateAndNormalizeDataset(parsed);
+    return this.writeRaw(validated);
+  }
+}
+
+export { validateAndNormalizeDataset };

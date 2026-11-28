@@ -1,0 +1,612 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  addMonthsISO,
+  formatSignedYen,
+  formatYen,
+  parseDecimalInput,
+  parseMoneyInput,
+  parseOptionalMoneyInput,
+} from '../src/utils/format';
+import {
+  calculateAttributePerformance,
+  calculateChannelFunnelMetrics,
+  calculateDealFinancials,
+  calculateFloorEstimate,
+  calculateFollowUpAlert,
+  calculateMonthlyDashboardKpis,
+  calculateReverseAppraisal,
+  calculateStagnation,
+} from '../src/utils/calculations';
+import {
+  buildBomCsv,
+  buildDealProfitTaxCsv,
+  buildInventoryValuationCsv,
+  buildKobutsuLedgerCsv,
+  DEAL_PROFIT_TAX_HEADERS,
+  INVENTORY_VALUATION_HEADERS,
+  KOBUTSU_LEDGER_HEADERS,
+} from '../src/utils/csvExport';
+import { createSeedDataset, createSeedFloorPrices } from '../src/repositories/seedData';
+import { validateAndNormalizeDataset } from '../src/repositories/LocalStorageRepository';
+import type { Customer, Deal, FloorPriceItem, Item, MarketingCost, Sale } from '../src/types/domain';
+
+test('parseMoneyInput handles full-width numerals, commas, yen symbols, and invalid inputs', () => {
+  assert.equal(parseMoneyInput('１２，３４５円'), 12345);
+  assert.equal(parseMoneyInput('￥５，０００'), 5000);
+  assert.equal(parseMoneyInput('  1,200,000 '), 1200000);
+  assert.equal(parseMoneyInput(''), 0);
+  assert.equal(parseMoneyInput('abc'), 0);
+  assert.equal(parseMoneyInput('-500'), 0);
+
+  assert.equal(parseOptionalMoneyInput(''), null);
+  assert.equal(parseOptionalMoneyInput('　'), null);
+  assert.equal(parseOptionalMoneyInput('３，５００円'), 3500);
+});
+
+test('formatYen and formatSignedYen format with 3-digit commas and yen suffix', () => {
+  assert.equal(formatYen(12500), '12,500円');
+  assert.equal(formatYen(-3000), '-3,000円');
+  assert.equal(formatSignedYen(45200), '+45,200円');
+  assert.equal(formatSignedYen(-2100), '-2,100円');
+  assert.equal(formatSignedYen(0), '0円');
+});
+
+test('calculateDealFinancials computes cumulative revenue and gross profit accurately', () => {
+  const deal: Deal = {
+    id: 'd1',
+    customerId: 'c1',
+    dealDate: '2026-11-10',
+    status: '成約',
+    dealType: '片付け買取',
+    slipNo: 'S-1',
+    totalBuyPrice: 10000,
+    travelCost: 1500,
+    otherExpense: 500,
+    referralIncome: 20000,
+    compliance: {
+      coolingOffChecked: true,
+      idVerified: true,
+      ownershipType: '本人',
+      memo: '',
+    },
+    createdAt: '2026-11-10T00:00:00Z',
+  };
+
+  const sales: Sale[] = [
+    {
+      id: 's1',
+      itemId: 'i1',
+      dealId: 'd1',
+      soldDate: '2026-11-12',
+      actualChannel: 'ヤフオク',
+      salePrice: 25000,
+      fee: 2200,
+      shippingCost: 1000,
+      transactionId: 'T1',
+      note: '',
+      createdAt: '2026-11-12T00:00:00Z',
+    },
+    {
+      id: 's2',
+      itemId: 'i2',
+      dealId: 'd1',
+      soldDate: '2026-11-15',
+      actualChannel: '古物市場',
+      salePrice: 8000,
+      fee: 800,
+      shippingCost: 400,
+      transactionId: 'T2',
+      note: '',
+      createdAt: '2026-11-15T00:00:00Z',
+    },
+    {
+      id: 's_other',
+      itemId: null,
+      dealId: null,
+      soldDate: '2026-11-18',
+      actualChannel: '浜屋・スクラップ',
+      salePrice: 99999,
+      fee: 0,
+      shippingCost: 0,
+      transactionId: '',
+      note: '',
+      createdAt: '2026-11-18T00:00:00Z',
+    },
+  ];
+
+  const fin = calculateDealFinancials(deal, sales);
+  assert.equal(fin.salesTotal, 33000);
+  assert.equal(fin.cumulativeRevenue, 53000); // 25000 + 8000 + 20000
+  assert.equal(fin.totalSalesFee, 3000);
+  assert.equal(fin.totalSalesShipping, 1400);
+  // 53000 - 10000 - (3000 + 1400) - 1500 - 500 = 36600
+  assert.equal(fin.grossProfit, 36600);
+});
+
+test('calculateStagnation checks 14-day and 30-day thresholds properly', () => {
+  const baseItem: Item = {
+    id: 'i1',
+    dealId: 'd1',
+    name: 'テスト商品',
+    kobutsuCategory: '道具類',
+    unitType: '単品',
+    quantityOrWeight: '1点',
+    conditionRank: 'B',
+    targetChannel: 'ネット単品',
+    status: '未仕分け',
+    allocatedBuyPrice: null,
+    staffInstruction: '',
+    storageLocation: '',
+    acquiredDate: '2026-11-14',
+    createdAt: '',
+  };
+
+  // 14日ちょうどは未警告、15日で警告
+  assert.equal(calculateStagnation(baseItem, '2026-11-28').alertLevel, 'none');
+  assert.equal(calculateStagnation(baseItem, '2026-11-29').alertLevel, 'warning');
+
+  const prepItem: Item = { ...baseItem, status: '出品準備中' };
+  assert.equal(calculateStagnation(prepItem, '2026-11-29').alertLevel, 'warning');
+
+  const listedItem: Item = { ...baseItem, status: '出品中', acquiredDate: '2026-10-29' };
+  // 10/29 -> 11/28 = 30日 (未警告), 11/29 = 31日 (danger)
+  assert.equal(calculateStagnation(listedItem, '2026-11-28').alertLevel, 'none');
+  assert.equal(calculateStagnation(listedItem, '2026-11-29').alertLevel, 'danger');
+
+  const soldItem: Item = { ...listedItem, status: '売却済' };
+  assert.equal(calculateStagnation(soldItem, '2026-11-29').alertLevel, 'none');
+});
+
+test('calculateMonthlyDashboardKpis aggregates visits, closing rate, pool sales, and gross profit', () => {
+  const deals: Deal[] = [
+    {
+      id: 'd1',
+      customerId: 'c1',
+      dealDate: '2026-11-05',
+      status: '成約',
+      dealType: '通常出張',
+      slipNo: '1',
+      totalBuyPrice: 20000,
+      travelCost: 1000,
+      otherExpense: 0,
+      referralIncome: 5000,
+      compliance: { coolingOffChecked: true, idVerified: true, ownershipType: '本人', memo: '' },
+      createdAt: '',
+    },
+    {
+      id: 'd2',
+      customerId: 'c2',
+      dealDate: '2026-11-08',
+      status: '失注',
+      dealType: '通常出張',
+      slipNo: '2',
+      totalBuyPrice: 0,
+      travelCost: 2000,
+      otherExpense: 0,
+      referralIncome: 0,
+      compliance: { coolingOffChecked: false, idVerified: false, ownershipType: '本人', memo: '' },
+      createdAt: '',
+    },
+    {
+      id: 'd3',
+      customerId: 'c3',
+      dealDate: '2026-11-15',
+      status: 'アポ確定',
+      dealType: '通常出張',
+      slipNo: '3',
+      totalBuyPrice: 0,
+      travelCost: 0,
+      otherExpense: 0,
+      referralIncome: 0,
+      compliance: { coolingOffChecked: false, idVerified: false, ownershipType: '本人', memo: '' },
+      createdAt: '',
+    },
+  ];
+
+  const sales: Sale[] = [
+    {
+      id: 's1',
+      itemId: 'i1',
+      dealId: 'd1',
+      soldDate: '2026-11-10',
+      actualChannel: 'ヤフオク',
+      salePrice: 40000,
+      fee: 3500,
+      shippingCost: 1000,
+      transactionId: '',
+      note: '',
+      createdAt: '',
+    },
+    {
+      id: 's_pool',
+      itemId: null,
+      dealId: null,
+      soldDate: '2026-11-20',
+      actualChannel: '浜屋・スクラップ',
+      salePrice: 12000,
+      fee: 0,
+      shippingCost: 0,
+      transactionId: '',
+      note: '',
+      createdAt: '',
+    },
+  ];
+
+  const kpis = calculateMonthlyDashboardKpis(deals, [], sales, '2026-11', '2026-11-28');
+  assert.equal(kpis.visitCount, 2); // 成約 + 失注 (アポ確定は含まない)
+  assert.equal(kpis.pendingCount, 1);
+  assert.equal(kpis.contractCount, 1);
+  assert.equal(kpis.closingRate, 50);
+  assert.equal(kpis.totalRevenue, 57000); // 40000 + 12000 + 5000
+  // grossProfit = 57000 - 20000 - (1000 + 2000 + 3500 + 1000) = 29500
+  assert.equal(kpis.grossProfit, 29500);
+  assert.equal(kpis.avgGrossProfitPerVisit, 14750);
+});
+
+test('seed dataset has 7 customers, 9 deals, 15 items, 15 floor prices, 5 marketing costs, and valid schema validation', () => {
+  const seed = createSeedDataset(new Date(2026, 10, 28));
+  assert.equal(seed.customers.length, 7);
+  assert.equal(seed.deals.length, 9);
+  assert.equal(seed.items.length, 15);
+  assert.equal(seed.floorPrices.length, 15);
+  assert.equal(seed.marketingCosts.length, 5);
+  assert.ok(seed.sales.some((s) => s.dealId === null));
+
+  const validated = validateAndNormalizeDataset(seed);
+  assert.equal(validated.items.length, 15);
+  assert.equal(validated.floorPrices.length, 15);
+  assert.equal(validated.marketingCosts.length, 5);
+
+  // 旧v1バックアップ互換（floorPrices / marketingCosts / nextFollowUpDate なしでもインポート可能）
+  const v1Compat = validateAndNormalizeDataset({
+    version: 1,
+    customers: seed.customers.map(({ nextFollowUpDate: _ignore, ...rest }) => rest),
+    deals: seed.deals,
+    items: seed.items,
+    sales: seed.sales,
+  });
+  assert.deepEqual(v1Compat.floorPrices, []);
+  assert.deepEqual(v1Compat.marketingCosts, []);
+  assert.equal(v1Compat.customers[0].nextFollowUpDate, null);
+
+  assert.throws(() => validateAndNormalizeDataset({ customers: [] }), /欠落/);
+});
+
+test('parseDecimalInput handles full-width decimals, commas, percentages, and invalid strings', () => {
+  assert.equal(parseDecimalInput('１２．５'), 12.5);
+  assert.equal(parseDecimalInput('10.5%'), 10.5);
+  assert.equal(parseDecimalInput('１，２３４．５６７', 2), 1234.57);
+  assert.equal(parseDecimalInput('-3.5'), 0);
+  assert.equal(parseDecimalInput('abc'), 0);
+});
+
+test('calculateReverseAppraisal computes break-even, recommended price, offer range, and risk flags', () => {
+  // 売価15,000円 / ヤフオク10%(1,500) / 送料1,000 / 粗利率30%(4,500)
+  const resRate = calculateReverseAppraisal({
+    expectedSalePrice: 15000,
+    feeRatePercent: 10,
+    estimatedShippingCost: 1000,
+    targetMode: 'rate',
+    targetMarginPercent: 30,
+    targetProfitAmount: 0,
+  });
+  assert.equal(resRate.feeAmount, 1500);
+  assert.equal(resRate.breakEvenBuyPrice, 12500);
+  assert.equal(resRate.desiredProfit, 4500);
+  assert.equal(resRate.recommendedBuyPrice, 8000);
+  assert.equal(resRate.offerRangeMin, 5600);
+  assert.equal(resRate.offerRangeMax, 8000);
+  assert.equal(resRate.isDeficitRisk, false);
+  assert.equal(resRate.isTargetUnreachable, false);
+
+  // 目標利益額モード（利益5,000円固定 / 手動手数料15%）
+  const resAmount = calculateReverseAppraisal({
+    expectedSalePrice: 20000,
+    feeRatePercent: 15,
+    estimatedShippingCost: 1500,
+    targetMode: 'amount',
+    targetMarginPercent: 0,
+    targetProfitAmount: 5000,
+  });
+  assert.equal(resAmount.breakEvenBuyPrice, 15500);
+  assert.equal(resAmount.recommendedBuyPrice, 10500);
+  assert.equal(resAmount.offerRangeMin, 7350);
+
+  // 赤字リスク（売価より送料+手数料が大きい）
+  const resDeficit = calculateReverseAppraisal({
+    expectedSalePrice: 1000,
+    feeRatePercent: 10,
+    estimatedShippingCost: 1200,
+    targetMode: 'rate',
+    targetMarginPercent: 20,
+    targetProfitAmount: 0,
+  });
+  assert.equal(resDeficit.breakEvenBuyPrice, 0);
+  assert.equal(resDeficit.recommendedBuyPrice, 0);
+  assert.equal(resDeficit.isDeficitRisk, true);
+});
+
+test('calculateFloorEstimate aggregates item counts, kg decimals, and destination subtotals', () => {
+  const seeds = createSeedFloorPrices(new Date(2026, 10, 28));
+  assert.equal(seeds.length, 15);
+
+  const ac: FloorPriceItem = seeds[0]; // エアコン100V 4,500円/個 (浜屋)
+  const copper: FloorPriceItem = seeds[11]; // 被覆銅線 480円/kg (スクラップ屋)
+
+  const est = calculateFloorEstimate([
+    { item: ac, quantity: 2 },
+    { item: copper, quantity: 10.5 },
+  ]);
+  assert.equal(est.lines.length, 2);
+  assert.equal(est.grandTotal, 14040); // 9000 + 5040
+  assert.equal(est.byDestination.length, 2);
+  assert.equal(est.byDestination[0].destination, '浜屋');
+  assert.equal(est.byDestination[0].subtotal, 9000);
+  assert.equal(est.byDestination[1].destination, 'スクラップ屋');
+  assert.equal(est.byDestination[1].subtotal, 5040);
+});
+
+test('calculateChannelFunnelMetrics computes funnel rates, CPA, avg profit, ROI, and alert flags', () => {
+  const customers: Customer[] = [
+    {
+      id: 'c_flyer',
+      name: 'チラシ顧客',
+      type: '個人',
+      channel: 'チラシ',
+      attribute: '優良リピーター',
+      phone: '',
+      area: '',
+      futureMemo: '',
+      nextFollowUpDate: null,
+      createdAt: '',
+    },
+    {
+      id: 'c_ppc',
+      name: 'リスティング顧客',
+      type: '個人',
+      channel: 'リスティング',
+      attribute: '金額ちゃん',
+      phone: '',
+      area: '',
+      futureMemo: '',
+      nextFollowUpDate: null,
+      createdAt: '',
+    },
+  ];
+
+  const deals: Deal[] = [
+    {
+      id: 'd_flyer_1',
+      customerId: 'c_flyer',
+      dealDate: '2026-11-10',
+      status: '成約',
+      dealType: '通常出張',
+      slipNo: '1',
+      totalBuyPrice: 10000,
+      travelCost: 1000,
+      otherExpense: 0,
+      referralIncome: 0,
+      compliance: { coolingOffChecked: true, idVerified: true, ownershipType: '本人', memo: '' },
+      createdAt: '',
+    },
+    {
+      id: 'd_ppc_1',
+      customerId: 'c_ppc',
+      dealDate: '2026-11-11',
+      status: '問合',
+      dealType: '通常出張',
+      slipNo: '',
+      totalBuyPrice: 0,
+      travelCost: 0,
+      otherExpense: 0,
+      referralIncome: 0,
+      compliance: { coolingOffChecked: false, idVerified: false, ownershipType: '本人', memo: '' },
+      createdAt: '',
+    },
+    {
+      id: 'd_ppc_2',
+      customerId: 'c_ppc',
+      dealDate: '2026-11-12',
+      status: '問合',
+      dealType: '通常出張',
+      slipNo: '',
+      totalBuyPrice: 0,
+      travelCost: 0,
+      otherExpense: 0,
+      referralIncome: 0,
+      compliance: { coolingOffChecked: false, idVerified: false, ownershipType: '本人', memo: '' },
+      createdAt: '',
+    },
+    {
+      id: 'd_ppc_3',
+      customerId: 'c_ppc',
+      dealDate: '2026-11-13',
+      status: '失注',
+      dealType: '通常出張',
+      slipNo: '2',
+      totalBuyPrice: 0,
+      travelCost: 2000,
+      otherExpense: 0,
+      referralIncome: 0,
+      compliance: { coolingOffChecked: false, idVerified: false, ownershipType: '本人', memo: '' },
+      createdAt: '',
+    },
+  ];
+
+  const sales: Sale[] = [
+    {
+      id: 's_flyer',
+      itemId: 'i1',
+      dealId: 'd_flyer_1',
+      soldDate: '2026-11-15',
+      actualChannel: 'ヤフオク',
+      salePrice: 40000,
+      fee: 4000,
+      shippingCost: 1000,
+      transactionId: '',
+      note: '',
+      createdAt: '',
+    },
+  ];
+
+  const costs: MarketingCost[] = [
+    { id: 'mc1', monthKey: '2026-11', channel: 'チラシ', cost: 15000, note: '', updatedAt: '' },
+    { id: 'mc2', monthKey: '2026-11', channel: 'リスティング', cost: 30000, note: '', updatedAt: '' },
+  ];
+
+  const summary = calculateChannelFunnelMetrics(deals, customers, sales, costs, '2026-11');
+  const flyer = summary.rows.find((r) => r.channel === 'チラシ')!;
+  const ppc = summary.rows.find((r) => r.channel === 'リスティング')!;
+
+  // チラシ: 問合1, アポ1(100%), 訪問1, 成約1(100%), 粗利=40000-10000-4000-1000-1000=24000, コスト=15000, CPA=15000, ROI=+9000
+  assert.equal(flyer.inquiryCount, 1);
+  assert.equal(flyer.appointmentRate, 100);
+  assert.equal(flyer.closingRate, 100);
+  assert.equal(flyer.cpa, 15000);
+  assert.equal(flyer.totalGrossProfit, 24000);
+  assert.equal(flyer.roi, 9000);
+  assert.equal(flyer.isLowAppointmentRate, false);
+  assert.equal(flyer.isNegativeRoi, false);
+
+  // リスティング: 問合3, アポ1(33.3%), 訪問1, 成約0(0%), 粗利=-2000, コスト=30000, CPA=null, ROI=-32000
+  assert.equal(ppc.inquiryCount, 3);
+  assert.equal(ppc.appointmentCount, 1);
+  assert.ok(ppc.appointmentRate !== null && Math.round(ppc.appointmentRate) === 33);
+  assert.equal(ppc.cpa, null);
+  assert.equal(ppc.avgGrossProfitPerVisit, -2000);
+  assert.equal(ppc.roi, -32000);
+  assert.equal(ppc.isLowAppointmentRate, true);
+  assert.equal(ppc.isNegativeRoi, true);
+
+  // 属性別集計確認
+  const attrRows = calculateAttributePerformance(deals, customers, sales, '2026-11');
+  const repeater = attrRows.find((r) => r.attribute === '優良リピーター')!;
+  const moneyCh = attrRows.find((r) => r.attribute === '金額ちゃん')!;
+  assert.equal(repeater.closingRate, 100);
+  assert.equal(repeater.avgGrossProfitPerVisit, 24000);
+  assert.equal(moneyCh.closingRate, 0);
+  assert.equal(moneyCh.avgGrossProfitPerVisit, -2000);
+});
+
+test('calculateFollowUpAlert and addMonthsISO handle reminders and month rollover safely', () => {
+  assert.equal(addMonthsISO(6, new Date(2026, 7, 31)), '2027-02-28'); // 8/31 + 6ヶ月 = 2/28
+
+  assert.equal(
+    calculateFollowUpAlert({ nextFollowUpDate: null }, '2026-11-28').alertLevel,
+    'none',
+  );
+  assert.equal(
+    calculateFollowUpAlert({ nextFollowUpDate: '2026-11-26' }, '2026-11-28').alertLevel,
+    'overdue',
+  );
+  assert.equal(
+    calculateFollowUpAlert({ nextFollowUpDate: '2026-11-28' }, '2026-11-28').label,
+    '本日連絡予定',
+  );
+  assert.equal(
+    calculateFollowUpAlert({ nextFollowUpDate: '2026-12-12' }, '2026-11-28').alertLevel,
+    'due-soon',
+  );
+  assert.equal(
+    calculateFollowUpAlert({ nextFollowUpDate: '2026-12-13' }, '2026-11-28').alertLevel,
+    'scheduled',
+  );
+});
+
+test('buildBomCsv emits UTF-8 BOM, CRLF, and escapes RFC 4180 special characters', () => {
+  const csv = buildBomCsv(['品名', '備考'], [['カメラ, "F3"', '改行\nあり']]);
+  assert.ok(csv.startsWith('\uFEFF'));
+  assert.ok(csv.includes('\r\n'));
+  assert.ok(csv.includes('"カメラ, ""F3""","改行\nあり"'));
+});
+
+test('buildKobutsuLedgerCsv outputs 16 required columns with buy/sell match, transactionId, and period filter', () => {
+  const seed = createSeedDataset(new Date(2026, 10, 28));
+  const resAll = buildKobutsuLedgerCsv({
+    customers: seed.customers,
+    deals: seed.deals,
+    items: seed.items,
+    sales: seed.sales,
+    includeNonKobutsu: true,
+  });
+
+  assert.ok(resAll.csv.startsWith('\uFEFF'));
+  const lines = resAll.csv.slice(1).trimEnd().split('\r\n');
+  assert.equal(lines[0], KOBUTSU_LEDGER_HEADERS.join(','));
+  // 15商品 + 商品紐づけなし雑品プール売上1件 = 16行
+  assert.equal(resAll.rowCount, 16);
+  assert.equal(lines.length, 17);
+  // カメラ売却行に取引IDと横並び売却先が含まれる
+  assert.ok(lines.some((l) => l.includes('買受/売却') && l.includes('YA-98412035') && l.includes('64800')));
+
+  // 古物対象外・廃品除外フィルタ
+  const resKobutsuOnly = buildKobutsuLedgerCsv({
+    customers: seed.customers,
+    deals: seed.deals,
+    items: seed.items,
+    sales: seed.sales,
+    includeNonKobutsu: false,
+  });
+  // item_seed_6, item_seed_15 と sale_seed_8 (雑品単体売上) の3件除外 → 13行
+  assert.equal(resKobutsuOnly.rowCount, 13);
+
+  // 期間フィルタ（2026-11-20〜2026-11-25 のみなど狭めると該当行だけになる）
+  const resNarrow = buildKobutsuLedgerCsv({
+    customers: seed.customers,
+    deals: seed.deals,
+    items: seed.items,
+    sales: seed.sales,
+    fromDate: '2026-11-01',
+    toDate: '2026-11-30',
+  });
+  assert.ok(resNarrow.rowCount >= 10 && resNarrow.rowCount <= 16);
+});
+
+test('buildDealProfitTaxCsv outputs deal financials, pool sales row, and totals row', () => {
+  const seed = createSeedDataset(new Date(2026, 10, 28));
+  const res = buildDealProfitTaxCsv({
+    customers: seed.customers,
+    deals: seed.deals,
+    sales: seed.sales,
+    periodMode: 'year',
+    monthKey: '2026-11',
+    year: '2026',
+  });
+
+  assert.ok(res.csv.startsWith('\uFEFF'));
+  const lines = res.csv.slice(1).trimEnd().split('\r\n');
+  assert.equal(lines[0], DEAL_PROFIT_TAX_HEADERS.join(','));
+  assert.equal(res.dealCount, 9);
+  assert.equal(res.poolSalesCount, 1);
+  // header(1) + 9 deals + 1 pool row + 1 totals row = 12 lines
+  assert.equal(lines.length, 12);
+  assert.ok(lines[lines.length - 1].startsWith('合計,'));
+});
+
+test('buildInventoryValuationCsv computes stocktake as-of date including retroactive unsold items', () => {
+  const seed = createSeedDataset(new Date(2026, 10, 28));
+  // 2026-11-28（当日）時点：15商品のうち売却済7点を除く8点が未売却在庫
+  const resToday = buildInventoryValuationCsv({
+    customers: seed.customers,
+    deals: seed.deals,
+    items: seed.items,
+    sales: seed.sales,
+    asOfDate: '2026-11-28',
+  });
+  assert.ok(resToday.csv.startsWith('\uFEFF'));
+  const linesToday = resToday.csv.slice(1).trimEnd().split('\r\n');
+  assert.equal(linesToday[0], INVENTORY_VALUATION_HEADERS.join(','));
+  assert.equal(resToday.itemCount, 8);
+  assert.equal(resToday.alertCount, 4);
+
+  // 2026-11-15（過去時点）：この時点以前に仕入れており、売却日が11-15より後の商品も含まれる
+  const resPast = buildInventoryValuationCsv({
+    customers: seed.customers,
+    deals: seed.deals,
+    items: seed.items,
+    sales: seed.sales,
+    asOfDate: '2026-11-15',
+  });
+  assert.ok(resPast.itemCount >= 4);
+});
