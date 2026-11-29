@@ -13,6 +13,7 @@ import {
   KOBUTSU_CATEGORIES,
   OWNERSHIP_TYPES,
   PRICE_MASTER_UNIT_TYPES,
+  REPEAT_POTENTIALS,
   SHIPPING_SIZE_KEYS,
   TARGET_CHANNELS,
   UNIT_TYPES,
@@ -57,7 +58,7 @@ function normalizePriceCategory(raw: unknown): string {
 
 function emptyDataset(): KaitoriDataset {
   return {
-    version: 5,
+    version: 6,
     exportedAt: new Date().toISOString(),
     customers: [],
     deals: [],
@@ -113,7 +114,21 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
 
   const customers: Customer[] = obj.customers.map((entry) => {
     const c = (entry ?? {}) as Record<string, unknown>;
-    return {
+    const followUpReason =
+      typeof c.followUpReason === 'string' && c.followUpReason.trim()
+        ? c.followUpReason.trim()
+        : undefined;
+    const referredByCustomerId =
+      typeof c.referredByCustomerId === 'string' && c.referredByCustomerId.trim()
+        ? c.referredByCustomerId.trim()
+        : undefined;
+    const repeatPotential =
+      typeof c.repeatPotential === 'string' &&
+      (REPEAT_POTENTIALS as readonly string[]).includes(c.repeatPotential)
+        ? (c.repeatPotential as Customer['repeatPotential'])
+        : undefined;
+
+    const base: Customer = {
       id: asNonEmptyString(c.id, 'customer.id'),
       name: asNonEmptyString(c.name, 'customer.name'),
       type: pickOne(c.type, CUSTOMER_TYPES, '個人'),
@@ -128,6 +143,10 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
           : null,
       createdAt: asString(c.createdAt, nowIso),
     };
+    if (followUpReason !== undefined) base.followUpReason = followUpReason;
+    if (referredByCustomerId !== undefined) base.referredByCustomerId = referredByCustomerId;
+    if (repeatPotential !== undefined) base.repeatPotential = repeatPotential;
+    return base;
   });
 
   const deals: Deal[] = obj.deals.map((entry) => {
@@ -272,14 +291,28 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
   const marketingCosts: MarketingCost[] = Array.isArray(obj.marketingCosts)
     ? obj.marketingCosts.map((entry) => {
         const mc = (entry ?? {}) as Record<string, unknown>;
-        return {
+        const ym = asNonEmptyString(
+          mc.yearMonth ?? mc.monthKey,
+          'marketingCost.yearMonth',
+        );
+        const rawVol = mc.volume;
+        const volume =
+          rawVol !== undefined && rawVol !== null && rawVol !== ''
+            ? asNonNegativeInt(rawVol)
+            : undefined;
+        const result: MarketingCost = {
           id: asNonEmptyString(mc.id, 'marketingCost.id'),
-          monthKey: asNonEmptyString(mc.monthKey, 'marketingCost.monthKey'),
+          yearMonth: ym,
+          monthKey: ym,
           channel: pickOne(mc.channel, ACQUISITION_CHANNELS, 'チラシ'),
           cost: asNonNegativeInt(mc.cost),
           note: asString(mc.note),
           updatedAt: asString(mc.updatedAt, nowIso),
         };
+        if (volume !== undefined && volume > 0) {
+          result.volume = volume;
+        }
+        return result;
       })
     : [];
 
@@ -317,7 +350,7 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
   };
 
   return {
-    version: typeof obj.version === 'number' ? obj.version : 5,
+    version: typeof obj.version === 'number' ? obj.version : 6,
     exportedAt: asString(obj.exportedAt, nowIso),
     customers,
     deals,
@@ -361,7 +394,7 @@ export class LocalStorageRepository implements IKaitoriRepository {
       ...dataset,
       floorPrices: normalizedPriceMasters,
       priceMasters: normalizedPriceMasters,
-      version: 5,
+      version: 6,
       exportedAt: new Date().toISOString(),
     };
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -474,6 +507,69 @@ export class LocalStorageRepository implements IKaitoriRepository {
               shippingSize: item.shippingSize ?? meta.shippingSize,
               estimatedShipping: item.estimatedShipping ?? meta.estimatedShipping,
               authenticityStatus: item.authenticityStatus ?? meta.authenticityStatus,
+            };
+          }),
+        };
+        changed = true;
+      }
+      if (next.version < 6) {
+        const nowDate = new Date();
+        const seedCosts = createSeedMarketingCosts(nowDate);
+        const existingCostMap = new Map(next.marketingCosts.map((c) => [c.id, c]));
+        const nextCosts = [...next.marketingCosts];
+        for (const sc of seedCosts) {
+          const existing = existingCostMap.get(sc.id);
+          if (!existing) {
+            if (sc.id.startsWith('mc_seed_prev_')) {
+              nextCosts.push(sc);
+            }
+          } else if (existing.volume === undefined && sc.volume !== undefined) {
+            const idx = nextCosts.findIndex((c) => c.id === sc.id);
+            if (idx >= 0) nextCosts[idx] = { ...existing, volume: sc.volume };
+          }
+        }
+        const seedFollowMeta: Record<string, Partial<Customer>> = {
+          cust_seed_1: {
+            followUpReason: '実家売却の相談・蔵整理の事前査定',
+            referredByCustomerId: 'cust_seed_2',
+            repeatPotential: '高',
+          },
+          cust_seed_2: {
+            followUpReason: '元請けへの手土産挨拶・来月解体現場ヒアリング',
+            repeatPotential: '高',
+          },
+          cust_seed_3: {
+            followUpReason: '物置内の園芸工具・陶器追加査定リマインド',
+            referredByCustomerId: 'cust_seed_1',
+            repeatPotential: '中',
+          },
+          cust_seed_4: {
+            followUpReason: '2年越しリピート確認・クローゼット整理案内',
+            repeatPotential: '中',
+          },
+          cust_seed_5: {
+            nextFollowUpDate: daysFromNowISO(13, nowDate),
+            followUpReason: '小型オフィス閉業・管財案件の再挨拶',
+            repeatPotential: '高',
+          },
+          cust_seed_6: {
+            followUpReason: '相場変動時の再査定フォロー',
+            repeatPotential: '低',
+          },
+          cust_seed_7: { repeatPotential: '低' },
+        };
+        next = {
+          ...next,
+          marketingCosts: nextCosts,
+          customers: next.customers.map((c) => {
+            const meta = seedFollowMeta[c.id];
+            if (!meta) return c;
+            return {
+              ...c,
+              nextFollowUpDate: c.nextFollowUpDate ?? meta.nextFollowUpDate ?? null,
+              followUpReason: c.followUpReason ?? meta.followUpReason,
+              referredByCustomerId: c.referredByCustomerId ?? meta.referredByCustomerId,
+              repeatPotential: c.repeatPotential ?? meta.repeatPotential,
             };
           }),
         };
@@ -637,20 +733,26 @@ export class LocalStorageRepository implements IKaitoriRepository {
 
   async saveMarketingCost(cost: MarketingCost): Promise<MarketingCost> {
     const data = await this.getAll();
-    data.marketingCosts = upsertById(data.marketingCosts, cost);
+    const ym = cost.yearMonth || cost.monthKey;
+    const normalized: MarketingCost = { ...cost, yearMonth: ym, monthKey: ym };
+    data.marketingCosts = upsertById(data.marketingCosts, normalized);
     this.writeRaw(data);
-    return cost;
+    return normalized;
   }
 
   async saveMarketingCostsBulk(costs: MarketingCost[]): Promise<MarketingCost[]> {
     const data = await this.getAll();
     let nextCosts = [...data.marketingCosts];
-    for (const c of costs) {
+    const normalizedList = costs.map((c) => {
+      const ym = c.yearMonth || c.monthKey;
+      return { ...c, yearMonth: ym, monthKey: ym };
+    });
+    for (const c of normalizedList) {
       nextCosts = upsertById(nextCosts, c);
     }
     data.marketingCosts = nextCosts;
     this.writeRaw(data);
-    return costs;
+    return normalizedList;
   }
 
   async deleteMarketingCost(id: string): Promise<void> {

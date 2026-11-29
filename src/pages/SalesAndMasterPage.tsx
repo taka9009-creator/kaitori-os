@@ -16,6 +16,7 @@ import {
   RotateCcw,
   Save,
   Search,
+  Share2,
   Sparkles,
   Trash2,
   Truck,
@@ -39,6 +40,7 @@ import {
   type ShippingSizeKey,
 } from '../types/domain';
 import {
+  calculateCustomerReferralStats,
   calculateDealFinancials,
   calculateFollowUpAlert,
   calculateSaleNet,
@@ -71,6 +73,7 @@ import { ConfirmDialog } from '../components/common/ConfirmDialog';
 import { CurrencyInput } from '../components/common/CurrencyInput';
 import { EmptyState } from '../components/common/EmptyState';
 import { FollowUpBadge } from '../components/common/StatusBadge';
+import { CustomerDetailModal } from '../components/modals/CustomerDetailModal';
 import { CustomerFormModal } from '../components/modals/CustomerFormModal';
 import { MarketingCostModal } from '../components/modals/MarketingCostModal';
 import { SaleConfirmModal } from '../components/modals/SaleConfirmModal';
@@ -135,6 +138,7 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
   const [custFollowUpOnly, setCustFollowUpOnly] = useState(false);
   const [custModalOpen, setCustModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
+  const [detailCustomerId, setDetailCustomerId] = useState<string | null>(null);
   const [deletingCustomer, setDeletingCustomer] = useState<Customer | null>(null);
 
   // 集客コストタブ
@@ -218,6 +222,11 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
     return { count: filteredSales.length, gross, costs, net };
   }, [filteredSales]);
 
+  const referralStatsMap = useMemo(
+    () => calculateCustomerReferralStats(customers, deals, sales),
+    [customers, deals, sales],
+  );
+
   const filteredCustomers = useMemo(() => {
     const q = custSearch.trim().toLowerCase();
     return customers.filter((c) => {
@@ -232,6 +241,7 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
         c.name.toLowerCase().includes(q) ||
         c.area.toLowerCase().includes(q) ||
         c.futureMemo.toLowerCase().includes(q) ||
+        (c.followUpReason ?? '').toLowerCase().includes(q) ||
         c.channel.toLowerCase().includes(q)
       );
     });
@@ -240,15 +250,23 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
   const costMonths = useMemo(() => {
     const set = new Set<string>([currentMonthKey()]);
     for (const mc of marketingCosts) {
-      if (mc.monthKey.length === 7) set.add(mc.monthKey);
+      const ym = mc.yearMonth || mc.monthKey;
+      if (ym.length === 7) set.add(ym);
     }
     return Array.from(set).sort((a, b) => b.localeCompare(a));
   }, [marketingCosts]);
 
   const filteredMarketingCosts = useMemo(() => {
     return [...marketingCosts]
-      .filter((mc) => (costMonthFilter === 'all' ? true : mc.monthKey === costMonthFilter))
-      .sort((a, b) => b.monthKey.localeCompare(a.monthKey) || b.cost - a.cost);
+      .filter((mc) => {
+        if (costMonthFilter === 'all') return true;
+        return (mc.yearMonth || mc.monthKey) === costMonthFilter;
+      })
+      .sort((a, b) => {
+        const ymA = a.yearMonth || a.monthKey;
+        const ymB = b.yearMonth || b.monthKey;
+        return ymB.localeCompare(ymA) || b.cost - a.cost;
+      });
   }, [costMonthFilter, marketingCosts]);
 
   const totalFilteredMarketingCost = useMemo(
@@ -807,6 +825,11 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
                   0,
                 );
                 const followUpInfo = calculateFollowUpAlert(cust);
+                const refStats = referralStatsMap.get(cust.id);
+                const referrer = cust.referredByCustomerId
+                  ? customerMap.get(cust.referredByCustomerId)
+                  : undefined;
+
                 return (
                   <div
                     key={cust.id}
@@ -821,10 +844,27 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
                           <span className="rounded border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-[#1E3A8A]">
                             {cust.attribute === '法人' ? '法人元請け' : cust.attribute}
                           </span>
+                          {cust.repeatPotential && (
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                                cust.repeatPotential === '高'
+                                  ? 'border-[#1E3A8A]/30 bg-blue-50 text-[#1E3A8A]'
+                                  : 'border-slate-200 bg-white text-slate-600'
+                              }`}
+                            >
+                              見込み:{cust.repeatPotential}
+                            </span>
+                          )}
                           <span className="text-xs text-slate-500">{cust.channel}</span>
                           <FollowUpBadge info={followUpInfo} />
                         </div>
-                        <h3 className="mt-1 text-base font-bold text-slate-900">{cust.name}</h3>
+                        <button
+                          type="button"
+                          onClick={() => setDetailCustomerId(cust.id)}
+                          className="mt-1 text-left text-base font-bold text-slate-900 hover:text-[#1E3A8A] hover:underline"
+                        >
+                          {cust.name}
+                        </button>
                         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-slate-500">
                           <span>
                             {cust.area || 'エリア未登録'}
@@ -840,6 +880,15 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
                       </div>
 
                       <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setDetailCustomerId(cust.id)}
+                          className="inline-flex h-9 items-center gap-1 rounded-lg border border-[#1E3A8A]/30 bg-blue-50/70 px-2.5 text-xs font-semibold text-[#1E3A8A] hover:bg-blue-100"
+                          aria-label="顧客詳細・紹介"
+                        >
+                          <Share2 className="h-3.5 w-3.5" />
+                          詳細・紹介
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
@@ -862,9 +911,40 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
                       </div>
                     </div>
 
-                    {cust.futureMemo && (
-                      <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
-                        次回見込み：{cust.futureMemo}
+                    {(cust.followUpReason || cust.futureMemo) && (
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 space-y-0.5">
+                        {cust.followUpReason && (
+                          <div className="font-semibold text-slate-800">
+                            フォロー理由：{cust.followUpReason}
+                          </div>
+                        )}
+                        {cust.futureMemo && <div>メモ：{cust.futureMemo}</div>}
+                      </div>
+                    )}
+
+                    {(referrer || (refStats && refStats.referredCustomerCount > 0)) && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs">
+                        {referrer ? (
+                          <button
+                            type="button"
+                            onClick={() => setDetailCustomerId(referrer.id)}
+                            className="font-medium text-slate-700 hover:text-[#1E3A8A] hover:underline"
+                          >
+                            紹介元：{referrer.name}
+                          </button>
+                        ) : (
+                          <span className="text-slate-400">直接流入</span>
+                        )}
+                        {refStats && refStats.referredCustomerCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setDetailCustomerId(cust.id)}
+                            className="font-bold text-[#1E3A8A] tabular-nums hover:underline"
+                          >
+                            紹介実績：{refStats.referredCustomerCount}名（
+                            {formatSignedYen(refStats.referredGrossProfit)}）
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -932,52 +1012,60 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
             />
           ) : (
             <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
-              {filteredMarketingCosts.map((mc) => (
-                <div
-                  key={mc.id}
-                  className="flex flex-col gap-2 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5"
-                >
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-semibold text-slate-700">
-                        {formatMonthLabel(mc.monthKey)}
-                      </span>
-                      <span className="text-sm font-bold text-slate-900">{mc.channel}</span>
-                      <span className="text-[11px] text-slate-400">
-                        {ACQUISITION_CHANNEL_HINTS[mc.channel]}
-                      </span>
+              {filteredMarketingCosts.map((mc) => {
+                const ym = mc.yearMonth || mc.monthKey;
+                return (
+                  <div
+                    key={mc.id}
+                    className="flex flex-col gap-2 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5"
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-semibold text-slate-700">
+                          {formatMonthLabel(ym)}
+                        </span>
+                        <span className="text-sm font-bold text-slate-900">{mc.channel}</span>
+                        {typeof mc.volume === 'number' && mc.volume > 0 && (
+                          <span className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-600 tabular-nums">
+                            配布/クリック：{mc.volume.toLocaleString('ja-JP')}
+                          </span>
+                        )}
+                        <span className="text-[11px] text-slate-400">
+                          {ACQUISITION_CHANNEL_HINTS[mc.channel]}
+                        </span>
+                      </div>
+                      {mc.note && <p className="mt-1 text-xs text-slate-600">{mc.note}</p>}
                     </div>
-                    {mc.note && <p className="mt-1 text-xs text-slate-600">{mc.note}</p>}
-                  </div>
 
-                  <div className="flex items-center justify-between gap-3 sm:justify-end">
-                    <span className="text-base font-bold text-slate-900 tabular-nums whitespace-nowrap">
-                      {formatYen(mc.cost)}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCostMonthFilter(mc.monthKey);
-                          setCostModalOpen(true);
-                        }}
-                        className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-50"
-                        aria-label="月次コスト編集"
-                      >
-                        <Edit3 className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDeletingCost(mc)}
-                        className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-300 text-red-600 hover:bg-red-50"
-                        aria-label="集客コスト削除"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                    <div className="flex items-center justify-between gap-3 sm:justify-end">
+                      <span className="text-base font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                        {formatYen(mc.cost)}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCostMonthFilter(ym);
+                            setCostModalOpen(true);
+                          }}
+                          className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-50"
+                          aria-label="月次コスト編集"
+                        >
+                          <Edit3 className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeletingCost(mc)}
+                          className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-300 text-red-600 hover:bg-red-50"
+                          aria-label="集客コスト削除"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1575,6 +1663,14 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
         poolMode={poolModalOpen}
       />
 
+      <CustomerDetailModal
+        isOpen={Boolean(detailCustomerId)}
+        customerId={detailCustomerId}
+        onClose={() => setDetailCustomerId(null)}
+        onSelectCustomerId={(id) => setDetailCustomerId(id)}
+        onOpenDealDetail={onOpenDealDetail}
+      />
+
       <CustomerFormModal
         isOpen={custModalOpen}
         onClose={() => {
@@ -1597,7 +1693,7 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
           if (deletingCost) await deleteMarketingCost(deletingCost.id);
         }}
         title="集客コスト記録を削除しますか？"
-        description={`${formatMonthLabel(deletingCost?.monthKey ?? '')}の「${deletingCost?.channel ?? ''}（${formatYen(deletingCost?.cost ?? 0)}）」を削除します。`}
+        description={`${formatMonthLabel(deletingCost?.yearMonth || deletingCost?.monthKey || '')}の「${deletingCost?.channel ?? ''}（${formatYen(deletingCost?.cost ?? 0)}）」を削除します。`}
         confirmLabel="削除する"
       />
 

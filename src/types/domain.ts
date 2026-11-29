@@ -23,6 +23,9 @@ export const CUSTOMER_ATTRIBUTES = [
 ] as const;
 export type CustomerAttribute = (typeof CUSTOMER_ATTRIBUTES)[number];
 
+export const REPEAT_POTENTIALS = ['高', '中', '低'] as const;
+export type RepeatPotential = (typeof REPEAT_POTENTIALS)[number];
+
 export interface Customer {
   id: string;
   name: string;
@@ -32,7 +35,10 @@ export interface Customer {
   phone: string;
   area: string;
   futureMemo: string;
-  nextFollowUpDate: string | null; // YYYY-MM-DD | null
+  nextFollowUpDate?: string | null; // YYYY-MM-DD | null
+  followUpReason?: string;
+  referredByCustomerId?: string;
+  repeatPotential?: RepeatPotential;
   createdAt: string;
 }
 
@@ -288,12 +294,16 @@ export interface QuickEntryDraft {
 
 export interface MarketingCost {
   id: string;
-  monthKey: string; // YYYY-MM
+  yearMonth: string; // YYYY-MM
+  monthKey: string; // 既存互換（常に yearMonth と同値）
   channel: AcquisitionChannel;
   cost: number;
-  note: string;
+  volume?: number; // 配布枚数・クリック数等（任意）
+  note?: string;
   updatedAt: string;
 }
+
+export type FunnelPeriodFilter = 'this_month' | 'last_month' | 'last_3_months' | 'all' | string;
 
 export interface AppSettings {
   hourlyWage: number;

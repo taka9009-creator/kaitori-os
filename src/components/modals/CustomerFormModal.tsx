@@ -1,15 +1,17 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useAppData } from '../../context/AppDataContext';
 import {
   ACQUISITION_CHANNELS,
   CUSTOMER_ATTRIBUTES,
   CUSTOMER_TYPES,
+  REPEAT_POTENTIALS,
   type AcquisitionChannel,
   type Customer,
   type CustomerAttribute,
   type CustomerType,
+  type RepeatPotential,
 } from '../../types/domain';
-import { addMonthsISO, generateId } from '../../utils/format';
+import { addMonthsISO, daysFromNowISO, generateId } from '../../utils/format';
 import { Modal } from '../common/Modal';
 
 interface CustomerFormModalProps {
@@ -19,13 +21,20 @@ interface CustomerFormModalProps {
   onSaved?: (customer: Customer) => void;
 }
 
+const FOLLOW_UP_REASON_PRESETS = [
+  '実家売却の相談',
+  '2年越しリピート確認',
+  '元請けへの手土産挨拶',
+  '追加査定のリマインド',
+];
+
 export function CustomerFormModal({
   isOpen,
   onClose,
   editingCustomer,
   onSaved,
 }: CustomerFormModalProps) {
-  const { saveCustomer } = useAppData();
+  const { customers, saveCustomer } = useAppData();
 
   const [name, setName] = useState('');
   const [type, setType] = useState<CustomerType>('個人');
@@ -35,8 +44,19 @@ export function CustomerFormModal({
   const [area, setArea] = useState('');
   const [futureMemo, setFutureMemo] = useState('');
   const [nextFollowUpDate, setNextFollowUpDate] = useState('');
+  const [followUpReason, setFollowUpReason] = useState('');
+  const [referredByCustomerId, setReferredByCustomerId] = useState('');
+  const [repeatPotential, setRepeatPotential] = useState<RepeatPotential | ''>('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const referrerCandidates = useMemo(
+    () =>
+      customers
+        .filter((c) => c.id !== editingCustomer?.id)
+        .sort((a, b) => a.name.localeCompare(b.name, 'ja')),
+    [customers, editingCustomer?.id],
+  );
 
   useEffect(() => {
     if (!isOpen) return;
@@ -49,6 +69,9 @@ export function CustomerFormModal({
       setArea(editingCustomer.area);
       setFutureMemo(editingCustomer.futureMemo);
       setNextFollowUpDate(editingCustomer.nextFollowUpDate ?? '');
+      setFollowUpReason(editingCustomer.followUpReason ?? '');
+      setReferredByCustomerId(editingCustomer.referredByCustomerId ?? '');
+      setRepeatPotential(editingCustomer.repeatPotential ?? '');
     } else {
       setName('');
       setType('個人');
@@ -58,6 +81,9 @@ export function CustomerFormModal({
       setArea('');
       setFutureMemo('');
       setNextFollowUpDate('');
+      setFollowUpReason('');
+      setReferredByCustomerId('');
+      setRepeatPotential('');
     }
     setError('');
   }, [editingCustomer, isOpen]);
@@ -80,6 +106,9 @@ export function CustomerFormModal({
         area: area.trim(),
         futureMemo: futureMemo.trim(),
         nextFollowUpDate: nextFollowUpDate.trim() || null,
+        followUpReason: followUpReason.trim() || undefined,
+        referredByCustomerId: referredByCustomerId.trim() || undefined,
+        repeatPotential: repeatPotential || undefined,
         createdAt: editingCustomer?.createdAt ?? new Date().toISOString(),
       };
       const saved = await saveCustomer(payload);
@@ -169,7 +198,7 @@ export function CustomerFormModal({
             >
               {CUSTOMER_ATTRIBUTES.map((attr) => (
                 <option key={attr} value={attr}>
-                  {attr}
+                  {attr === '法人' ? '法人元請け' : attr}
                 </option>
               ))}
             </select>
@@ -201,7 +230,7 @@ export function CustomerFormModal({
             />
           </div>
 
-          <div className="sm:col-span-2">
+          <div>
             <label className="mb-1.5 block text-xs font-semibold text-slate-700">
               エリア（市区町村など）
             </label>
@@ -214,9 +243,61 @@ export function CustomerFormModal({
             />
           </div>
 
+          <div>
+            <label className="mb-1.5 block text-xs font-semibold text-slate-700">
+              リピート・紹介見込み度
+            </label>
+            <div className="grid grid-cols-4 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setRepeatPotential('')}
+                className={`min-h-[42px] rounded-lg border px-2 text-xs font-semibold ${
+                  repeatPotential === ''
+                    ? 'border-[#1E3A8A] bg-blue-50 text-[#1E3A8A]'
+                    : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                未定
+              </button>
+              {REPEAT_POTENTIALS.map((pot) => (
+                <button
+                  key={pot}
+                  type="button"
+                  onClick={() => setRepeatPotential(pot)}
+                  className={`min-h-[42px] rounded-lg border px-2 text-xs font-semibold ${
+                    repeatPotential === pot
+                      ? 'border-[#1E3A8A] bg-[#1E3A8A] text-white'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {pot}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="sm:col-span-2">
             <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-              次回連絡予定日（リピート・見込みリマインド）
+              紹介元の顧客・元請け（誰の紹介か）
+            </label>
+            <select
+              value={referredByCustomerId}
+              onChange={(e) => setReferredByCustomerId(e.target.value)}
+              aria-label="紹介元顧客"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm focus:border-[#1E3A8A] focus:outline-none"
+            >
+              <option value="">紹介元なし（直接集客）</option>
+              {referrerCandidates.map((cand) => (
+                <option key={cand.id} value={cand.id}>
+                  {cand.name}（{cand.type} / {cand.area || 'エリア未登録'}）
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="mb-1.5 block text-xs font-semibold text-slate-700">
+              次回フォロー予定日（リピート・紹介リマインド）
             </label>
             <div className="flex flex-wrap items-center gap-2">
               <input
@@ -226,6 +307,13 @@ export function CustomerFormModal({
                 aria-label="次回連絡予定日"
                 className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm focus:border-[#1E3A8A] focus:outline-none"
               />
+              <button
+                type="button"
+                onClick={() => setNextFollowUpDate(daysFromNowISO(7))}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                +1週間
+              </button>
               {[
                 { label: '+1ヶ月', months: 1 },
                 { label: '+3ヶ月', months: 3 },
@@ -254,10 +342,36 @@ export function CustomerFormModal({
 
           <div className="sm:col-span-2">
             <label className="mb-1.5 block text-xs font-semibold text-slate-700">
+              フォロー理由・目的
+            </label>
+            <input
+              type="text"
+              value={followUpReason}
+              onChange={(e) => setFollowUpReason(e.target.value)}
+              placeholder="例：実家売却の相談 / 2年越しリピート確認 / 元請けへの手土産挨拶"
+              aria-label="フォロー理由"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm focus:border-[#1E3A8A] focus:outline-none"
+            />
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {FOLLOW_UP_REASON_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setFollowUpReason(preset)}
+                  className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="mb-1.5 block text-xs font-semibold text-slate-700">
               家じまい・売却・次回見込みメモ
             </label>
             <textarea
-              rows={3}
+              rows={2}
               value={futureMemo}
               onChange={(e) => setFutureMemo(e.target.value)}
               placeholder="実家の片付け予定、法人紹介ルール、注意点など"

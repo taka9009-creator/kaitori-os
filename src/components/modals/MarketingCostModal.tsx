@@ -10,8 +10,10 @@ import {
 import {
   currentMonthKey,
   formatMonthLabel,
+  formatNumber,
   formatYen,
   generateId,
+  parseMoneyInput,
   shiftMonthKey,
 } from '../../utils/format';
 import { CurrencyInput } from '../common/CurrencyInput';
@@ -26,7 +28,21 @@ interface MarketingCostModalProps {
 interface DraftRow {
   existingId: string | null;
   cost: number;
+  volumeText: string;
   note: string;
+}
+
+function resolveInitialYearMonth(initial?: string): string {
+  if (!initial || initial === 'all' || initial === 'this_month' || initial === 'last_3_months') {
+    return currentMonthKey();
+  }
+  if (initial === 'last_month') {
+    return shiftMonthKey(currentMonthKey(), -1);
+  }
+  if (/^\d{4}-\d{2}$/.test(initial)) {
+    return initial;
+  }
+  return currentMonthKey();
 }
 
 export function MarketingCostModal({
@@ -36,13 +52,11 @@ export function MarketingCostModal({
 }: MarketingCostModalProps) {
   const { marketingCosts, saveMarketingCostsBulk, deleteMarketingCost, notify } = useAppData();
 
-  const [monthKey, setMonthKey] = useState<string>(() =>
-    initialMonthKey && initialMonthKey !== 'all' ? initialMonthKey : currentMonthKey(),
-  );
+  const [monthKey, setMonthKey] = useState<string>(() => resolveInitialYearMonth(initialMonthKey));
   const [rows, setRows] = useState<Record<AcquisitionChannel, DraftRow>>(() => {
     const init = {} as Record<AcquisitionChannel, DraftRow>;
     for (const ch of ACQUISITION_CHANNELS) {
-      init[ch] = { existingId: null, cost: 0, note: '' };
+      init[ch] = { existingId: null, cost: 0, volumeText: '', note: '' };
     }
     return init;
   });
@@ -50,9 +64,7 @@ export function MarketingCostModal({
 
   useEffect(() => {
     if (!isOpen) return;
-    const nextMonth =
-      initialMonthKey && initialMonthKey !== 'all' ? initialMonthKey : currentMonthKey();
-    setMonthKey(nextMonth);
+    setMonthKey(resolveInitialYearMonth(initialMonthKey));
   }, [initialMonthKey, isOpen]);
 
   useEffect(() => {
@@ -60,16 +72,18 @@ export function MarketingCostModal({
     const next = {} as Record<AcquisitionChannel, DraftRow>;
     for (const ch of ACQUISITION_CHANNELS) {
       const matched = marketingCosts.filter(
-        (mc) => mc.monthKey === monthKey && mc.channel === ch,
+        (mc) => (mc.yearMonth || mc.monthKey) === monthKey && mc.channel === ch,
       );
       const totalCost = matched.reduce((acc, m) => acc + m.cost, 0);
+      const totalVolume = matched.reduce((acc, m) => acc + (m.volume ?? 0), 0);
       const combinedNote = matched
-        .map((m) => m.note.trim())
+        .map((m) => (m.note ?? '').trim())
         .filter(Boolean)
         .join(' / ');
       next[ch] = {
         existingId: matched[0]?.id ?? null,
         cost: totalCost,
+        volumeText: totalVolume > 0 ? String(totalVolume) : '',
         note: combinedNote,
       };
     }
@@ -77,8 +91,7 @@ export function MarketingCostModal({
   }, [isOpen, marketingCosts, monthKey]);
 
   const totalCost = useMemo(
-    () =>
-      ACQUISITION_CHANNELS.reduce((acc, ch) => acc + (rows[ch]?.cost ?? 0), 0),
+    () => ACQUISITION_CHANNELS.reduce((acc, ch) => acc + (rows[ch]?.cost ?? 0), 0),
     [rows],
   );
 
@@ -93,18 +106,23 @@ export function MarketingCostModal({
       for (const ch of ACQUISITION_CHANNELS) {
         const draft = rows[ch];
         const matched = marketingCosts.filter(
-          (mc) => mc.monthKey === monthKey && mc.channel === ch,
+          (mc) => (mc.yearMonth || mc.monthKey) === monthKey && mc.channel === ch,
         );
-        if (draft.cost > 0 || draft.note.trim()) {
-          toSave.push({
+        const parsedVolume = parseMoneyInput(draft.volumeText);
+        if (draft.cost > 0 || parsedVolume > 0 || draft.note.trim()) {
+          const item: MarketingCost = {
             id: draft.existingId ?? generateId('mc'),
+            yearMonth: monthKey,
             monthKey,
             channel: ch,
             cost: draft.cost,
             note: draft.note.trim(),
             updatedAt: nowIso,
-          });
-          // 同一月・同一経路で複数レコードに分かれていた場合は1レコードに統合する
+          };
+          if (parsedVolume > 0) {
+            item.volume = parsedVolume;
+          }
+          toSave.push(item);
           for (const extra of matched.slice(1)) {
             toDeleteIds.push(extra.id);
           }
@@ -132,13 +150,13 @@ export function MarketingCostModal({
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title="月次広告・集客コスト登録"
-      subtitle="集客経路ごとの月別広告費・会場費・交流会費を登録してCPAとROIを自動算出します"
+      title="月次広告・集客コスト管理"
+      subtitle="対象月ごとに集客経路別の費用・配布数/クリック数・メモを一括登録し、CPAとROIを自動算出します"
       size="xl"
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-3">
           <div className="text-xs font-semibold text-slate-700 sm:text-sm">
-            {formatMonthLabel(monthKey)} 合計広告費：
+            {formatMonthLabel(monthKey)} 合計集客コスト：
             <span className="ml-1 text-base font-bold text-[#1E3A8A] tabular-nums">
               {formatYen(totalCost)}
             </span>
@@ -168,24 +186,32 @@ export function MarketingCostModal({
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
           <div className="flex items-center gap-2 text-xs font-bold text-slate-800 sm:text-sm">
             <Megaphone className="h-4 w-4 text-[#1E3A8A]" />
-            <span>対象月</span>
+            <span>対象月（YYYY-MM）</span>
           </div>
-          <div className="inline-flex items-center rounded-lg border border-slate-300 bg-white p-0.5">
+          <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => setMonthKey((prev) => shiftMonthKey(prev, -1))}
-              className="flex h-8 w-8 items-center justify-center rounded text-slate-600 hover:bg-slate-100"
+              className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 hover:bg-slate-100"
               aria-label="前月"
             >
               <ChevronLeft className="h-4 w-4" />
             </button>
-            <span className="px-3 text-sm font-bold text-slate-900">
-              {formatMonthLabel(monthKey)}
-            </span>
+            <input
+              type="month"
+              value={monthKey}
+              onChange={(e) => {
+                if (/^\d{4}-\d{2}$/.test(e.target.value)) {
+                  setMonthKey(e.target.value);
+                }
+              }}
+              aria-label="集客コスト対象月"
+              className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-sm font-bold text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+            />
             <button
               type="button"
               onClick={() => setMonthKey((prev) => shiftMonthKey(prev, 1))}
-              className="flex h-8 w-8 items-center justify-center rounded text-slate-600 hover:bg-slate-100"
+              className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 hover:bg-slate-100"
               aria-label="次月"
             >
               <ChevronRight className="h-4 w-4" />
@@ -193,49 +219,151 @@ export function MarketingCostModal({
           </div>
         </div>
 
-        {/* 8経路入力リスト */}
-        <div className="space-y-2.5">
+        {/* PC: シンプルな表形式フォーム */}
+        <div className="hidden overflow-x-auto rounded-xl border border-slate-200 sm:block">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
+              <tr>
+                <th className="px-3 py-2.5">集客経路</th>
+                <th className="w-44 px-3 py-2.5">集客コスト（税込）</th>
+                <th className="w-36 px-3 py-2.5">配布数 / click等（任意）</th>
+                <th className="px-3 py-2.5">媒体・内容メモ</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 bg-white">
+              {ACQUISITION_CHANNELS.map((ch) => {
+                const row = rows[ch] ?? { existingId: null, cost: 0, volumeText: '', note: '' };
+                const volNum = parseMoneyInput(row.volumeText);
+                const unitCostText =
+                  row.cost > 0 && volNum > 0
+                    ? `単価 @${formatNumber(Math.round(row.cost / volNum))}円`
+                    : null;
+
+                return (
+                  <tr key={ch} className="hover:bg-slate-50/50">
+                    <td className="px-3 py-2.5 align-top">
+                      <div className="font-bold text-slate-900">{ch}</div>
+                      <div className="text-[11px] text-slate-400">
+                        {ACQUISITION_CHANNEL_HINTS[ch]}
+                      </div>
+                    </td>
+                    <td className="px-2.5 py-2 align-top">
+                      <CurrencyInput
+                        value={row.cost}
+                        onChange={(val) =>
+                          setRows((prev) => ({
+                            ...prev,
+                            [ch]: { ...prev[ch], cost: val },
+                          }))
+                        }
+                        inputMode="numeric"
+                        aria-label={`${ch}の集客コスト`}
+                      />
+                    </td>
+                    <td className="px-2.5 py-2 align-top">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={row.volumeText}
+                        onChange={(e) =>
+                          setRows((prev) => ({
+                            ...prev,
+                            [ch]: { ...prev[ch], volumeText: e.target.value },
+                          }))
+                        }
+                        placeholder="枚数/件数"
+                        aria-label={`${ch}の配布数・クリック数`}
+                        className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-right text-xs font-semibold text-slate-900 tabular-nums focus:border-[#1E3A8A] focus:outline-none sm:text-sm"
+                      />
+                      {unitCostText && (
+                        <div className="mt-0.5 text-right text-[10px] text-slate-500 tabular-nums">
+                          {unitCostText}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-2.5 py-2 align-top">
+                      <input
+                        type="text"
+                        value={row.note}
+                        onChange={(e) =>
+                          setRows((prev) => ({
+                            ...prev,
+                            [ch]: { ...prev[ch], note: e.target.value },
+                          }))
+                        }
+                        placeholder="媒体名・地域・会場費内訳等"
+                        className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs focus:border-[#1E3A8A] focus:outline-none sm:text-sm"
+                      />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* スマホ用入力カード */}
+        <div className="space-y-2.5 sm:hidden">
           {ACQUISITION_CHANNELS.map((ch) => {
-            const row = rows[ch] ?? { existingId: null, cost: 0, note: '' };
+            const row = rows[ch] ?? { existingId: null, cost: 0, volumeText: '', note: '' };
             return (
               <div
                 key={ch}
-                className="grid gap-3 rounded-xl border border-slate-200 bg-white p-3.5 sm:grid-cols-12 sm:items-center"
+                className="space-y-2 rounded-xl border border-slate-200 bg-white p-3.5"
               >
-                <div className="sm:col-span-4">
+                <div>
                   <div className="text-sm font-bold text-slate-900">{ch}</div>
                   <div className="text-[11px] text-slate-500">
                     {ACQUISITION_CHANNEL_HINTS[ch]}
                   </div>
                 </div>
-
-                <div className="sm:col-span-4">
-                  <CurrencyInput
-                    value={row.cost}
-                    onChange={(val) =>
-                      setRows((prev) => ({
-                        ...prev,
-                        [ch]: { ...prev[ch], cost: val },
-                      }))
-                    }
-                    aria-label={`${ch}の集客コスト`}
-                  />
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                      費用（円）
+                    </label>
+                    <CurrencyInput
+                      value={row.cost}
+                      onChange={(val) =>
+                        setRows((prev) => ({
+                          ...prev,
+                          [ch]: { ...prev[ch], cost: val },
+                        }))
+                      }
+                      aria-label={`${ch}の集客コスト`}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                      配布数/click（任意）
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={row.volumeText}
+                      onChange={(e) =>
+                        setRows((prev) => ({
+                          ...prev,
+                          [ch]: { ...prev[ch], volumeText: e.target.value },
+                        }))
+                      }
+                      placeholder="例: 5000"
+                      className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-right text-sm font-semibold tabular-nums focus:border-[#1E3A8A] focus:outline-none"
+                    />
+                  </div>
                 </div>
-
-                <div className="sm:col-span-4">
-                  <input
-                    type="text"
-                    value={row.note}
-                    onChange={(e) =>
-                      setRows((prev) => ({
-                        ...prev,
-                        [ch]: { ...prev[ch], note: e.target.value },
-                      }))
-                    }
-                    placeholder="媒体名・部数・会場メモ等"
-                    className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs focus:border-[#1E3A8A] focus:outline-none sm:text-sm"
-                  />
-                </div>
+                <input
+                  type="text"
+                  value={row.note}
+                  onChange={(e) =>
+                    setRows((prev) => ({
+                      ...prev,
+                      [ch]: { ...prev[ch], note: e.target.value },
+                    }))
+                  }
+                  placeholder="媒体名・メモ等"
+                  className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs focus:border-[#1E3A8A] focus:outline-none"
+                />
               </div>
             );
           })}

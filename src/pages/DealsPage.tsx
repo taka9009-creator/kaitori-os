@@ -44,6 +44,7 @@ import {
   FollowUpBadge,
   StagnationBadge,
 } from '../components/common/StatusBadge';
+import { CustomerDetailModal } from '../components/modals/CustomerDetailModal';
 import { CustomerFormModal } from '../components/modals/CustomerFormModal';
 import { DealFormModal } from '../components/modals/DealFormModal';
 import { ItemFormModal } from '../components/modals/ItemFormModal';
@@ -74,6 +75,7 @@ export function DealsPage({ selectedDealId, onSelectDealId }: DealsPageProps) {
   const [searchQuery, setSearchQuery] = useState('');
 
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
+  const [detailCustomerId, setDetailCustomerId] = useState<string | null>(null);
 
   const [dealModalOpen, setDealModalOpen] = useState(false);
   const [editingDeal, setEditingDeal] = useState<Deal | null>(null);
@@ -311,18 +313,39 @@ export function DealsPage({ selectedDealId, onSelectDealId }: DealsPageProps) {
                     </span>
                   )}
                 </div>
+                {(customer.repeatPotential || customer.followUpReason) && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                    {customer.repeatPotential && (
+                      <span className="rounded border border-[#1E3A8A]/30 bg-blue-50 px-1.5 py-0.5 text-[10px] font-bold text-[#1E3A8A]">
+                        見込み:{customer.repeatPotential}
+                      </span>
+                    )}
+                    {customer.followUpReason && (
+                      <span>フォロー理由：{customer.followUpReason}</span>
+                    )}
+                  </div>
+                )}
                 {customer.futureMemo && (
                   <p className="text-xs text-slate-600">次回見込み：{customer.futureMemo}</p>
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => setEditingCustomer(customer)}
-                className="min-h-[34px] shrink-0 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                顧客・次回連絡日を編集
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setDetailCustomerId(customer.id)}
+                  className="min-h-[34px] rounded-lg border border-[#1E3A8A]/30 bg-blue-50/70 px-3 py-1 text-xs font-semibold text-[#1E3A8A] hover:bg-blue-100"
+                >
+                  顧客詳細・紹介
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingCustomer(customer)}
+                  className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  顧客・次回連絡日を編集
+                </button>
+              </div>
             </div>
           )}
         </section>
@@ -619,6 +642,14 @@ export function DealsPage({ selectedDealId, onSelectDealId }: DealsPageProps) {
           isOpen={Boolean(editingCustomer)}
           onClose={() => setEditingCustomer(null)}
           editingCustomer={editingCustomer}
+        />
+
+        <CustomerDetailModal
+          isOpen={Boolean(detailCustomerId)}
+          customerId={detailCustomerId}
+          onClose={() => setDetailCustomerId(null)}
+          onSelectCustomerId={(id) => setDetailCustomerId(id)}
+          onOpenDealDetail={(id) => onSelectDealId(id)}
         />
       </div>
     );

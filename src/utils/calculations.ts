@@ -19,7 +19,7 @@ import {
   type TargetChannel,
   type UnitType,
 } from '../types/domain';
-import { formatYen, parseLocalDate, todayISO } from './format';
+import { formatYen, parseLocalDate, shiftMonthKey, todayISO } from './format';
 
 export interface DealFinancials {
   salesCount: number;
@@ -168,13 +168,39 @@ export interface DashboardKpis {
   stagnationTotalCount: number;
 }
 
-function matchesMonth(isoDate: string, monthKey: string): boolean {
-  if (monthKey === 'all') return true;
-  return isoDate.startsWith(`${monthKey}-`);
+export function matchesPeriod(
+  isoDateOrMonth: string,
+  period: string,
+  referenceDateISO: string = todayISO(),
+): boolean {
+  if (!isoDateOrMonth) return false;
+  if (period === 'all') return true;
+  const currentYm = referenceDateISO.slice(0, 7);
+  if (period === 'this_month') {
+    return isoDateOrMonth === currentYm || isoDateOrMonth.startsWith(`${currentYm}-`);
+  }
+  if (period === 'last_month') {
+    const prevYm = shiftMonthKey(currentYm, -1);
+    return isoDateOrMonth === prevYm || isoDateOrMonth.startsWith(`${prevYm}-`);
+  }
+  if (period === 'last_3_months') {
+    const m0 = currentYm;
+    const m1 = shiftMonthKey(currentYm, -1);
+    const m2 = shiftMonthKey(currentYm, -2);
+    return (
+      isoDateOrMonth === m0 ||
+      isoDateOrMonth.startsWith(`${m0}-`) ||
+      isoDateOrMonth === m1 ||
+      isoDateOrMonth.startsWith(`${m1}-`) ||
+      isoDateOrMonth === m2 ||
+      isoDateOrMonth.startsWith(`${m2}-`)
+    );
+  }
+  return isoDateOrMonth === period || isoDateOrMonth.startsWith(`${period}-`);
 }
 
 /**
- * ダッシュボード用の月次（または全期間）KPIを計算する。
+ * ダッシュボード用の期間別（今月・先月・過去3ヶ月・月指定・全期間）KPIを計算する。
  */
 export function calculateMonthlyDashboardKpis(
   deals: Deal[],
@@ -183,8 +209,8 @@ export function calculateMonthlyDashboardKpis(
   monthKey: string,
   referenceDateISO: string = todayISO(),
 ): DashboardKpis {
-  const targetDeals = deals.filter((d) => matchesMonth(d.dealDate, monthKey));
-  const targetSales = sales.filter((s) => matchesMonth(s.soldDate, monthKey));
+  const targetDeals = deals.filter((d) => matchesPeriod(d.dealDate, monthKey, referenceDateISO));
+  const targetSales = sales.filter((s) => matchesPeriod(s.soldDate, monthKey, referenceDateISO));
 
   const visitDeals = targetDeals.filter(
     (d) => d.status === '訪問済' || d.status === '成約' || d.status === '失注',
@@ -475,6 +501,7 @@ export interface ChannelFunnelRow {
   contractCount: number;
   closingRate: number | null;
   marketingCost: number;
+  totalVolume: number;
   cpa: number | null;
   totalGrossProfit: number;
   avgGrossProfitPerVisit: number | null;
@@ -495,6 +522,7 @@ export interface ChannelFunnelSummary {
     contractCount: number;
     closingRate: number | null;
     marketingCost: number;
+    totalVolume: number;
     cpa: number | null;
     totalGrossProfit: number;
     avgGrossProfitPerVisit: number | null;
@@ -510,19 +538,22 @@ export function calculateChannelFunnelMetrics(
   customers: Customer[],
   sales: Sale[],
   marketingCosts: MarketingCost[],
-  monthKey: string,
+  periodKey: string,
+  referenceDateISO: string = todayISO(),
 ): ChannelFunnelSummary {
   const customerMap = new Map(customers.map((c) => [c.id, c]));
-  const targetDeals = deals.filter((d) => matchesMonth(d.dealDate, monthKey));
+  const targetDeals = deals.filter((d) => matchesPeriod(d.dealDate, periodKey, referenceDateISO));
   const targetCosts = marketingCosts.filter((mc) =>
-    monthKey === 'all' ? true : mc.monthKey === monthKey,
+    matchesPeriod(mc.yearMonth || mc.monthKey, periodKey, referenceDateISO),
   );
 
   const dealsByChannel = new Map<AcquisitionChannel, Deal[]>();
   const costByChannel = new Map<AcquisitionChannel, number>();
+  const volumeByChannel = new Map<AcquisitionChannel, number>();
   for (const ch of ACQUISITION_CHANNELS) {
     dealsByChannel.set(ch, []);
     costByChannel.set(ch, 0);
+    volumeByChannel.set(ch, 0);
   }
 
   for (const deal of targetDeals) {
@@ -533,18 +564,16 @@ export function calculateChannelFunnelMetrics(
 
   for (const mc of targetCosts) {
     costByChannel.set(mc.channel, (costByChannel.get(mc.channel) ?? 0) + mc.cost);
+    volumeByChannel.set(
+      mc.channel,
+      (volumeByChannel.get(mc.channel) ?? 0) + (mc.volume ?? 0),
+    );
   }
 
   const rows: ChannelFunnelRow[] = ACQUISITION_CHANNELS.map((channel) => {
     const chDeals = dealsByChannel.get(channel) ?? [];
     const inquiryCount = chDeals.length;
-    const appointmentCount = chDeals.filter(
-      (d) =>
-        d.status === 'アポ確定' ||
-        d.status === '訪問済' ||
-        d.status === '成約' ||
-        d.status === '失注',
-    ).length;
+    const appointmentCount = chDeals.filter((d) => d.status !== '問合').length;
     const appointmentRate =
       inquiryCount > 0 ? (appointmentCount / inquiryCount) * 100 : null;
 
@@ -555,6 +584,7 @@ export function calculateChannelFunnelMetrics(
     const closingRate = visitCount > 0 ? (contractCount / visitCount) * 100 : null;
 
     const marketingCost = costByChannel.get(channel) ?? 0;
+    const totalVolume = volumeByChannel.get(channel) ?? 0;
     const cpa = contractCount > 0 ? Math.round(marketingCost / contractCount) : null;
     const totalGrossProfit = chDeals.reduce(
       (acc, deal) => acc + calculateDealFinancials(deal, sales).grossProfit,
@@ -573,6 +603,7 @@ export function calculateChannelFunnelMetrics(
       contractCount,
       closingRate,
       marketingCost,
+      totalVolume,
       cpa,
       totalGrossProfit,
       avgGrossProfitPerVisit,
@@ -588,10 +619,11 @@ export function calculateChannelFunnelMetrics(
   const totalVisit = rows.reduce((acc, r) => acc + r.visitCount, 0);
   const totalContract = rows.reduce((acc, r) => acc + r.contractCount, 0);
   const totalMarketingCost = rows.reduce((acc, r) => acc + r.marketingCost, 0);
+  const totalVolume = rows.reduce((acc, r) => acc + r.totalVolume, 0);
   const totalGrossProfit = rows.reduce((acc, r) => acc + r.totalGrossProfit, 0);
 
   return {
-    monthKey,
+    monthKey: periodKey,
     rows,
     totals: {
       inquiryCount: totalInquiry,
@@ -601,6 +633,7 @@ export function calculateChannelFunnelMetrics(
       contractCount: totalContract,
       closingRate: totalVisit > 0 ? (totalContract / totalVisit) * 100 : null,
       marketingCost: totalMarketingCost,
+      totalVolume,
       cpa: totalContract > 0 ? Math.round(totalMarketingCost / totalContract) : null,
       totalGrossProfit,
       avgGrossProfitPerVisit:
@@ -618,20 +651,23 @@ export interface AttributePerformanceRow {
   contractCount: number;
   closingRate: number | null;
   totalGrossProfit: number;
+  avgGrossProfit: number | null;
   avgGrossProfitPerVisit: number | null;
+  profitSharePercent: number;
 }
 
 /**
- * 顧客属性別の成約率・平均粗利を集計する。
+ * 顧客属性別の件数・成約率・平均最終粗利・総粗利構成比を集計する。
  */
 export function calculateAttributePerformance(
   deals: Deal[],
   customers: Customer[],
   sales: Sale[],
-  monthKey: string,
+  periodKey: string,
+  referenceDateISO: string = todayISO(),
 ): AttributePerformanceRow[] {
   const customerMap = new Map(customers.map((c) => [c.id, c]));
-  const targetDeals = deals.filter((d) => matchesMonth(d.dealDate, monthKey));
+  const targetDeals = deals.filter((d) => matchesPeriod(d.dealDate, periodKey, referenceDateISO));
 
   const dealsByAttr = new Map<CustomerAttribute, Deal[]>();
   for (const attr of CUSTOMER_ATTRIBUTES) {
@@ -644,7 +680,7 @@ export function calculateAttributePerformance(
     dealsByAttr.get(cust.attribute)?.push(deal);
   }
 
-  return CUSTOMER_ATTRIBUTES.map((attribute) => {
+  const baseRows = CUSTOMER_ATTRIBUTES.map((attribute) => {
     const attrDeals = dealsByAttr.get(attribute) ?? [];
     const dealCount = attrDeals.length;
     const visitCount = attrDeals.filter(
@@ -658,6 +694,12 @@ export function calculateAttributePerformance(
     );
     const avgGrossProfitPerVisit =
       visitCount > 0 ? Math.round(totalGrossProfit / visitCount) : null;
+    const avgGrossProfit =
+      visitCount > 0
+        ? Math.round(totalGrossProfit / visitCount)
+        : dealCount > 0
+          ? Math.round(totalGrossProfit / dealCount)
+          : null;
 
     return {
       attribute,
@@ -667,9 +709,23 @@ export function calculateAttributePerformance(
       contractCount,
       closingRate,
       totalGrossProfit,
+      avgGrossProfit,
       avgGrossProfitPerVisit,
     };
   });
+
+  const positiveTotalProfit = baseRows.reduce(
+    (acc, row) => (row.totalGrossProfit > 0 ? acc + row.totalGrossProfit : acc),
+    0,
+  );
+
+  return baseRows.map((row) => ({
+    ...row,
+    profitSharePercent:
+      positiveTotalProfit > 0 && row.totalGrossProfit > 0
+        ? (row.totalGrossProfit / positiveTotalProfit) * 100
+        : 0,
+  }));
 }
 
 export type FollowUpAlertLevel = 'none' | 'overdue' | 'due-soon' | 'scheduled';
@@ -724,6 +780,62 @@ export function calculateFollowUpAlert(
     alertLevel: 'scheduled',
     label: `あと${daysUntil}日`,
   };
+}
+
+export interface CustomerReferralStats {
+  customerId: string;
+  referredCustomerCount: number;
+  referredCustomerIds: string[];
+  referredDealCount: number;
+  referredContractCount: number;
+  referredGrossProfit: number;
+}
+
+/**
+ * 各顧客・元請けが紹介した別の顧客（referredByCustomerId）の数・案件数・累計紹介粗利を集計する。
+ */
+export function calculateCustomerReferralStats(
+  customers: Customer[],
+  deals: Deal[],
+  sales: Sale[],
+): Map<string, CustomerReferralStats> {
+  const map = new Map<string, CustomerReferralStats>();
+  for (const c of customers) {
+    map.set(c.id, {
+      customerId: c.id,
+      referredCustomerCount: 0,
+      referredCustomerIds: [],
+      referredDealCount: 0,
+      referredContractCount: 0,
+      referredGrossProfit: 0,
+    });
+  }
+
+  const referrerOfCustomer = new Map<string, string>();
+  for (const c of customers) {
+    if (c.referredByCustomerId && c.referredByCustomerId !== c.id) {
+      const parentStat = map.get(c.referredByCustomerId);
+      if (parentStat) {
+        parentStat.referredCustomerCount += 1;
+        parentStat.referredCustomerIds.push(c.id);
+        referrerOfCustomer.set(c.id, c.referredByCustomerId);
+      }
+    }
+  }
+
+  for (const deal of deals) {
+    const referrerId = referrerOfCustomer.get(deal.customerId);
+    if (!referrerId) continue;
+    const parentStat = map.get(referrerId);
+    if (!parentStat) continue;
+    parentStat.referredDealCount += 1;
+    if (deal.status === '成約') {
+      parentStat.referredContractCount += 1;
+    }
+    parentStat.referredGrossProfit += calculateDealFinancials(deal, sales).grossProfit;
+  }
+
+  return map;
 }
 
 // =============================================================================

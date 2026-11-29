@@ -10,7 +10,7 @@ import {
   type PriceMasterItem,
   type Sale,
 } from '../types/domain';
-import { currentMonthKey, daysAgoISO, daysFromNowISO, toISODate } from '../utils/format';
+import { currentMonthKey, daysAgoISO, daysFromNowISO, shiftMonthKey, toISODate } from '../utils/format';
 
 export function createSeedSettings(now: Date = new Date()): AppSettings {
   return {
@@ -181,46 +181,98 @@ export const createSeedFloorPrices = createSeedPriceMasters;
 
 export function createSeedMarketingCosts(now: Date = new Date()): MarketingCost[] {
   const nowIso = now.toISOString();
-  const monthKey = currentMonthKey(now);
+  const thisMonth = currentMonthKey(now);
+  const lastMonth = shiftMonthKey(thisMonth, -1);
   return [
     {
       id: 'mc_seed_1',
-      monthKey,
+      yearMonth: thisMonth,
+      monthKey: thisMonth,
       channel: 'リスティング',
       cost: 35000,
+      volume: 420,
       note: 'Google検索広告（出張買取＋地域名キーワード）',
       updatedAt: nowIso,
     },
     {
       id: 'mc_seed_2',
-      monthKey,
+      yearMonth: thisMonth,
+      monthKey: thisMonth,
       channel: 'ポータルサイト',
       cost: 24000,
+      volume: 18,
       note: 'おいくら・ヒカカク月額送客課金',
       updatedAt: nowIso,
     },
     {
       id: 'mc_seed_3',
-      monthKey,
+      yearMonth: thisMonth,
+      monthKey: thisMonth,
       channel: 'チラシ',
       cost: 18000,
+      volume: 5000,
       note: '青葉区・中原区ポスティング5,000部印刷費込',
       updatedAt: nowIso,
     },
     {
       id: 'mc_seed_4',
-      monthKey,
+      yearMonth: thisMonth,
+      monthKey: thisMonth,
       channel: '異業種交流会',
       cost: 8000,
+      volume: 2,
       note: '不動産・士業交流会参加費（2回分）',
       updatedAt: nowIso,
     },
     {
       id: 'mc_seed_5',
-      monthKey,
+      yearMonth: thisMonth,
+      monthKey: thisMonth,
       channel: '催事',
       cost: 15000,
+      volume: 3,
       note: '駅前スーパー催事ブース出店料前払',
+      updatedAt: nowIso,
+    },
+    // 先月分（直近2ヶ月比較・過去3ヶ月集計用）
+    {
+      id: 'mc_seed_prev_1',
+      yearMonth: lastMonth,
+      monthKey: lastMonth,
+      channel: 'リスティング',
+      cost: 28000,
+      volume: 340,
+      note: '先月Google検索広告',
+      updatedAt: nowIso,
+    },
+    {
+      id: 'mc_seed_prev_2',
+      yearMonth: lastMonth,
+      monthKey: lastMonth,
+      channel: 'ポータルサイト',
+      cost: 20000,
+      volume: 15,
+      note: '先月おいくら・ヒカカク送客課金',
+      updatedAt: nowIso,
+    },
+    {
+      id: 'mc_seed_prev_3',
+      yearMonth: lastMonth,
+      monthKey: lastMonth,
+      channel: 'チラシ',
+      cost: 16000,
+      volume: 4500,
+      note: '先月ポスティング4,500部',
+      updatedAt: nowIso,
+    },
+    {
+      id: 'mc_seed_prev_4',
+      yearMonth: lastMonth,
+      monthKey: lastMonth,
+      channel: 'MEO・HP',
+      cost: 12000,
+      volume: 1,
+      note: '先月Googleビジネスプロフィール運用・地域LP更新',
       updatedAt: nowIso,
     },
   ];
@@ -257,6 +309,9 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       area: '川崎市中原区',
       futureMemo: '来年春にご実家（世田谷区）の蔵整理・家じまい予定あり。事前連絡約束済み。',
       nextFollowUpDate: daysFromNowISO(4, now),
+      followUpReason: '実家売却の相談・蔵整理の事前査定',
+      referredByCustomerId: 'cust_seed_2',
+      repeatPotential: '高',
       createdAt: nowIso,
     },
     {
@@ -269,6 +324,8 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       area: '横浜市港北区',
       futureMemo: '月2〜3件の解体前残置物合ドロ紹介ルート。2tトラック配車窓口は田中部長。',
       nextFollowUpDate: daysFromNowISO(0, now),
+      followUpReason: '元請けへの手土産挨拶・来月解体現場ヒアリング',
+      repeatPotential: '高',
       createdAt: nowIso,
     },
     {
@@ -281,6 +338,9 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       area: '横浜市青葉区',
       futureMemo: '大型家具は提携遺品整理社へ送客。来月物置内の園芸工具・陶器追加査定予定。',
       nextFollowUpDate: daysFromNowISO(-2, now),
+      followUpReason: '物置内の園芸工具・陶器追加査定リマインド',
+      referredByCustomerId: 'cust_seed_1',
+      repeatPotential: '中',
       createdAt: nowIso,
     },
     {
@@ -292,7 +352,9 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       phone: '090-7745-2910',
       area: '東京都大田区',
       futureMemo: '他社相見積あり。次回売却時はブランドバッグ相場説明を丁寧に行う。',
-      nextFollowUpDate: daysFromNowISO(45, now),
+      nextFollowUpDate: daysFromNowISO(11, now),
+      followUpReason: '2年越しリピート確認・クローゼット整理案内',
+      repeatPotential: '中',
       createdAt: nowIso,
     },
     {
@@ -304,7 +366,9 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       phone: '03-5412-9070',
       area: '東京都品川区',
       futureMemo: '弁護士事務所経由のオフィス閉業・管財案件。相見積で惜しくも失注、次回小型オフィス案件待ち。',
-      nextFollowUpDate: null,
+      nextFollowUpDate: daysFromNowISO(13, now),
+      followUpReason: '小型オフィス閉業・管財案件の再挨拶',
+      repeatPotential: '高',
       createdAt: nowIso,
     },
     {
@@ -316,7 +380,9 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       phone: '090-5581-3402',
       area: '川崎市高津区',
       futureMemo: '新品相場に近い希望額を主張。再値下げタイミングで連絡予定。',
-      nextFollowUpDate: daysFromNowISO(10, now),
+      nextFollowUpDate: daysFromNowISO(28, now),
+      followUpReason: '相場変動時の再査定フォロー',
+      repeatPotential: '低',
       createdAt: nowIso,
     },
     {
@@ -329,6 +395,7 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
       area: '横浜市都筑区',
       futureMemo: '古い家電の無料引取のみの問合せ多め。事前電話ヒアリング必須。',
       nextFollowUpDate: null,
+      repeatPotential: '低',
       createdAt: nowIso,
     },
   ];
@@ -945,7 +1012,7 @@ export function createSeedDataset(now: Date = new Date()): KaitoriDataset {
 
   const priceMasters = createSeedPriceMasters(now);
   return {
-    version: 5,
+    version: 6,
     exportedAt: nowIso,
     customers,
     deals,

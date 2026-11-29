@@ -12,6 +12,7 @@ import {
   buildDailySasageReportText,
   calculateAttributePerformance,
   calculateChannelFunnelMetrics,
+  calculateCustomerReferralStats,
   calculateDealFinancials,
   calculateFloorEstimate,
   calculateFollowUpAlert,
@@ -20,6 +21,7 @@ import {
   calculateSalesEfficiencyKpis,
   calculateSasageProfitability,
   calculateStagnation,
+  matchesPeriod,
 } from '../src/utils/calculations';
 import {
   buildBomCsv,
@@ -271,19 +273,19 @@ test('calculateMonthlyDashboardKpis aggregates visits, closing rate, pool sales,
   assert.equal(kpis.avgGrossProfitPerVisit, 14750);
 });
 
-test('seed dataset has 7 customers, 9 deals, 15 items, 15 floor prices, 5 marketing costs, and valid schema validation', () => {
+test('seed dataset has 7 customers, 9 deals, 15 items, 15 floor prices, 9 marketing costs, and valid schema validation', () => {
   const seed = createSeedDataset(new Date(2026, 10, 28));
   assert.equal(seed.customers.length, 7);
   assert.equal(seed.deals.length, 9);
   assert.equal(seed.items.length, 15);
   assert.equal(seed.floorPrices.length, 15);
-  assert.equal(seed.marketingCosts.length, 5);
+  assert.equal(seed.marketingCosts.length, 9);
   assert.ok(seed.sales.some((s) => s.dealId === null));
 
   const validated = validateAndNormalizeDataset(seed);
   assert.equal(validated.items.length, 15);
   assert.equal(validated.floorPrices.length, 15);
-  assert.equal(validated.marketingCosts.length, 5);
+  assert.equal(validated.marketingCosts.length, 9);
 
   // 旧v1バックアップ互換（floorPrices / marketingCosts / nextFollowUpDate なしでもインポート可能）
   const v1Compat = validateAndNormalizeDataset({
@@ -542,8 +544,8 @@ test('calculateChannelFunnelMetrics computes funnel rates, CPA, avg profit, ROI,
   ];
 
   const costs: MarketingCost[] = [
-    { id: 'mc1', monthKey: '2026-11', channel: 'チラシ', cost: 15000, note: '', updatedAt: '' },
-    { id: 'mc2', monthKey: '2026-11', channel: 'リスティング', cost: 30000, note: '', updatedAt: '' },
+    { id: 'mc1', yearMonth: '2026-11', monthKey: '2026-11', channel: 'チラシ', cost: 15000, volume: 5000, note: '', updatedAt: '' },
+    { id: 'mc2', yearMonth: '2026-11', monthKey: '2026-11', channel: 'リスティング', cost: 30000, note: '', updatedAt: '' },
   ];
 
   const summary = calculateChannelFunnelMetrics(deals, customers, sales, costs, '2026-11');
@@ -841,4 +843,89 @@ test('demo AI draft, authenticity highlight, and v3->v4 dataset backward compati
   assert.equal(normalized.items.length, 1);
   assert.equal(normalized.settings?.hourlyWage, 1200);
   assert.equal(normalized.settings?.shippingRates['クリックポスト'], 185);
+});
+
+test('matchesPeriod handles presets across year rollover cleanly', () => {
+  assert.equal(matchesPeriod('2026-01-15', 'this_month', '2026-01-20'), true);
+  assert.equal(matchesPeriod('2025-12-31', 'this_month', '2026-01-20'), false);
+  assert.equal(matchesPeriod('2025-12-31', 'last_month', '2026-01-20'), true);
+  assert.equal(matchesPeriod('2025-11-01', 'last_3_months', '2026-01-20'), true);
+  assert.equal(matchesPeriod('2025-10-31', 'last_3_months', '2026-01-20'), false);
+  assert.equal(matchesPeriod('2024-03-01', 'all', '2026-01-20'), true);
+  assert.equal(matchesPeriod('2025-12', 'last_month', '2026-01-20'), true);
+});
+
+test('funnel ROI, attribute profit share, referral stats, and v5->v6 backward compatibility are division-safe', () => {
+  const seed = createSeedDataset(new Date(2026, 10, 28));
+
+  // 全期間ファネル計算とvolume集計
+  const funnelAll = calculateChannelFunnelMetrics(
+    seed.deals,
+    seed.customers,
+    seed.sales,
+    seed.marketingCosts,
+    'all',
+    '2026-11-28',
+  );
+  assert.ok(funnelAll.totals.totalVolume > 0);
+  assert.ok(Number.isFinite(funnelAll.totals.roi));
+
+  // ゼロ除算セーフティ確認（データ空でもNaN/Infinityが出ない）
+  const emptyFunnel = calculateChannelFunnelMetrics([], [], [], [], 'this_month', '2026-11-28');
+  assert.equal(emptyFunnel.totals.appointmentRate, null);
+  assert.equal(emptyFunnel.totals.closingRate, null);
+  assert.equal(emptyFunnel.totals.cpa, null);
+  assert.equal(emptyFunnel.totals.avgGrossProfitPerVisit, null);
+  assert.equal(emptyFunnel.totals.roi, 0);
+
+  // 属性別パフォーマンスの平均粗利・構成比確認
+  const attrRows = calculateAttributePerformance(seed.deals, seed.customers, seed.sales, 'all', '2026-11-28');
+  const shareSum = attrRows.reduce((acc, r) => acc + r.profitSharePercent, 0);
+  assert.ok(Math.abs(shareSum - 100) < 0.5);
+
+  const emptyAttr = calculateAttributePerformance([], [], [], 'this_month', '2026-11-28');
+  assert.ok(emptyAttr.every((r) => r.avgGrossProfit === null && r.profitSharePercent === 0));
+
+  // 紹介実績マップ確認（seedの法人元請けが1件以上の紹介を持つ）
+  const refMap = calculateCustomerReferralStats(seed.customers, seed.deals, seed.sales);
+  const referrerEntry = Array.from(refMap.values()).find((s) => s.referredCustomerCount > 0);
+  assert.ok(referrerEntry && referrerEntry.referredCustomerCount >= 1);
+
+  // 旧v5形式（yearMonth なし、Customer の紹介・フォロー拡張項目なし）の互換性確認
+  const legacyV5 = {
+    version: 5,
+    exportedAt: '2026-11-20T00:00:00Z',
+    customers: [
+      {
+        id: 'c_old',
+        name: '旧v5顧客',
+        type: '個人',
+        attribute: '優良リピーター',
+        channel: 'チラシ',
+        phone: '090-0000-0000',
+        area: '渋谷区',
+        futureMemo: '来年春連絡',
+        nextFollowUpDate: '2026-12-01',
+        createdAt: '2026-11-01T00:00:00Z',
+      },
+    ],
+    deals: [],
+    items: [],
+    sales: [],
+    marketingCosts: [
+      {
+        id: 'mc_old',
+        monthKey: '2026-10',
+        channel: 'チラシ',
+        cost: 25000,
+        note: '10月ポスティング',
+        updatedAt: '2026-10-31T00:00:00Z',
+      },
+    ],
+  };
+  const v6Normalized = validateAndNormalizeDataset(legacyV5);
+  assert.equal(v6Normalized.marketingCosts[0].yearMonth, '2026-10');
+  assert.equal(v6Normalized.marketingCosts[0].monthKey, '2026-10');
+  assert.equal(v6Normalized.customers[0].name, '旧v5顧客');
+  assert.equal(v6Normalized.customers[0].followUpReason, undefined);
 });

@@ -9,7 +9,7 @@ import {
   ClipboardCopy,
   Megaphone,
   Phone,
-  Plus,
+  Share2,
   Sparkles,
   Timer,
   TrendingUp,
@@ -27,11 +27,13 @@ import {
   buildDailySasageReportText,
   calculateAttributePerformance,
   calculateChannelFunnelMetrics,
+  calculateCustomerReferralStats,
   calculateDealFinancials,
   calculateFollowUpAlert,
   calculateMonthlyDashboardKpis,
   calculateSalesEfficiencyKpis,
   calculateStagnation,
+  matchesPeriod,
 } from '../utils/calculations';
 import {
   currentMonthKey,
@@ -49,10 +51,28 @@ import {
   TargetChannelBadge,
 } from '../components/common/StatusBadge';
 import { EmptyState } from '../components/common/EmptyState';
+import { CustomerDetailModal } from '../components/modals/CustomerDetailModal';
 import { CustomerFormModal } from '../components/modals/CustomerFormModal';
 import { DealFormModal } from '../components/modals/DealFormModal';
 import { MarketingCostModal } from '../components/modals/MarketingCostModal';
 import { SaleConfirmModal } from '../components/modals/SaleConfirmModal';
+
+const PERIOD_PRESETS = [
+  { value: 'this_month', label: '今月' },
+  { value: 'last_month', label: '先月' },
+  { value: 'last_3_months', label: '過去3ヶ月' },
+  { value: 'all', label: '全期間' },
+] as const;
+
+function resolveEditableMonthKey(period: string): string {
+  if (period === 'this_month' || period === 'last_3_months' || period === 'all') {
+    return currentMonthKey();
+  }
+  if (period === 'last_month') {
+    return shiftMonthKey(currentMonthKey(), -1);
+  }
+  return /^\d{4}-\d{2}$/.test(period) ? period : currentMonthKey();
+}
 
 interface DashboardPageProps {
   onNavigateTab: (tab: AppTab) => void;
@@ -69,12 +89,13 @@ export function DashboardPage({
 }: DashboardPageProps) {
   const { customers, deals, items, sales, marketingCosts, settings, saveItem, notify } =
     useAppData();
-  const [selectedMonth, setSelectedMonth] = useState<string>(() => currentMonthKey());
+  const [selectedMonth, setSelectedMonth] = useState<string>('this_month');
   const [showAllChannels, setShowAllChannels] = useState(false);
 
   const [saleModalItem, setSaleModalItem] = useState<Item | null>(null);
   const [costModalOpen, setCostModalOpen] = useState(false);
   const [editingFollowUpCustomer, setEditingFollowUpCustomer] = useState<Customer | null>(null);
+  const [detailCustomerId, setDetailCustomerId] = useState<string | null>(null);
   const [newDealCustomerId, setNewDealCustomerId] = useState<string | null>(null);
 
   const customerMap = useMemo(() => new Map(customers.map((c) => [c.id, c])), [customers]);
@@ -88,7 +109,8 @@ export function DashboardPage({
       if (s.soldDate.length >= 7) set.add(s.soldDate.slice(0, 7));
     }
     for (const mc of marketingCosts) {
-      if (mc.monthKey.length === 7) set.add(mc.monthKey);
+      const ym = mc.yearMonth || mc.monthKey;
+      if (ym.length === 7) set.add(ym);
     }
     return Array.from(set).sort((a, b) => b.localeCompare(a));
   }, [deals, marketingCosts, sales]);
@@ -120,24 +142,56 @@ export function DashboardPage({
     [customers, deals, sales, selectedMonth],
   );
 
+  const referralStatsMap = useMemo(
+    () => calculateCustomerReferralStats(customers, deals, sales),
+    [customers, deals, sales],
+  );
+
   const followUpAlerts = useMemo(() => {
     return customers
       .map((customer) => ({
         customer,
         alert: calculateFollowUpAlert(customer),
+        referralStats: referralStatsMap.get(customer.id),
+        referrer: customer.referredByCustomerId
+          ? customerMap.get(customer.referredByCustomerId)
+          : undefined,
       }))
       .filter(
         (entry) =>
           entry.alert.alertLevel === 'overdue' || entry.alert.alertLevel === 'due-soon',
       )
       .sort((a, b) => (a.alert.daysUntil ?? 999) - (b.alert.daysUntil ?? 999));
-  }, [customers]);
+  }, [customerMap, customers, referralStatsMap]);
+
+  const topReferralCustomers = useMemo(() => {
+    return customers
+      .map((customer) => ({
+        customer,
+        stats: referralStatsMap.get(customer.id) ?? {
+          customerId: customer.id,
+          referredCustomerCount: 0,
+          referredCustomerIds: [],
+          referredDealCount: 0,
+          referredContractCount: 0,
+          referredGrossProfit: 0,
+        },
+        alert: calculateFollowUpAlert(customer),
+      }))
+      .filter(
+        (row) => row.stats.referredCustomerCount > 0 || row.customer.repeatPotential === '高',
+      )
+      .sort(
+        (a, b) =>
+          b.stats.referredGrossProfit - a.stats.referredGrossProfit ||
+          b.stats.referredCustomerCount - a.stats.referredCustomerCount ||
+          (a.alert.daysUntil ?? 999) - (b.alert.daysUntil ?? 999),
+      )
+      .slice(0, 6);
+  }, [customers, referralStatsMap]);
 
   const recentDealRows = useMemo(() => {
-    const filtered =
-      selectedMonth === 'all'
-        ? deals
-        : deals.filter((d) => d.dealDate.startsWith(`${selectedMonth}-`));
+    const filtered = deals.filter((d) => matchesPeriod(d.dealDate, selectedMonth));
     const base = filtered.length > 0 ? filtered : deals;
     return [...base]
       .sort((a, b) => b.dealDate.localeCompare(a.dealDate))
@@ -225,16 +279,34 @@ export function DashboardPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* 月切替コントロール */}
-          <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5">
+          {/* 期間切替コントロール */}
+          <div className="inline-flex flex-wrap items-center rounded-lg border border-slate-200 bg-white p-0.5">
+            {PERIOD_PRESETS.map((preset) => {
+              const active = selectedMonth === preset.value;
+              return (
+                <button
+                  key={preset.value}
+                  type="button"
+                  onClick={() => setSelectedMonth(preset.value)}
+                  className={`min-h-[34px] rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                    active
+                      ? 'bg-[#1E3A8A] text-white'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+            <span className="mx-0.5 h-5 w-px bg-slate-200" aria-hidden="true" />
             <button
               type="button"
               onClick={() =>
                 setSelectedMonth((prev) =>
-                  prev === 'all' ? currentMonthKey() : shiftMonthKey(prev, -1),
+                  shiftMonthKey(resolveEditableMonthKey(prev), -1),
                 )
               }
-              className="flex h-9 w-8 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100"
+              className="flex h-8 w-7 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100"
               aria-label="前月"
             >
               <ChevronLeft className="h-4 w-4" />
@@ -242,24 +314,32 @@ export function DashboardPage({
             <select
               value={selectedMonth}
               onChange={(e) => setSelectedMonth(e.target.value)}
-              aria-label="集計月"
-              className="bg-transparent px-2 py-1 text-xs font-semibold text-slate-800 focus:outline-none sm:text-sm"
+              aria-label="集計期間"
+              className="bg-transparent px-1.5 py-1 text-xs font-semibold text-slate-800 focus:outline-none"
             >
-              <option value="all">全期間</option>
-              {availableMonths.map((m) => (
-                <option key={m} value={m}>
-                  {formatMonthLabel(m)}
-                </option>
-              ))}
+              <optgroup label="期間プリセット">
+                {PERIOD_PRESETS.map((preset) => (
+                  <option key={preset.value} value={preset.value}>
+                    {preset.label}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="月指定">
+                {availableMonths.map((m) => (
+                  <option key={m} value={m}>
+                    {formatMonthLabel(m)}
+                  </option>
+                ))}
+              </optgroup>
             </select>
             <button
               type="button"
               onClick={() =>
                 setSelectedMonth((prev) =>
-                  prev === 'all' ? currentMonthKey() : shiftMonthKey(prev, 1),
+                  shiftMonthKey(resolveEditableMonthKey(prev), 1),
                 )
               }
-              className="flex h-9 w-8 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100"
+              className="flex h-8 w-7 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100"
               aria-label="次月"
             >
               <ChevronRight className="h-4 w-4" />
@@ -285,6 +365,158 @@ export function DashboardPage({
           </button>
         </div>
       </div>
+
+      {/* 上部アラートエリア：フォロー予定の顧客・元請けリマインダー */}
+      <section
+        aria-label="フォロー予定の顧客リマインダー"
+        className={`rounded-xl border bg-white ${
+          followUpAlerts.length > 0 ? 'border-amber-300' : 'border-slate-200'
+        }`}
+      >
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 sm:px-5 ${
+            followUpAlerts.length > 0
+              ? 'border-amber-200 bg-amber-50/50'
+              : 'border-slate-200 bg-slate-50/50'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <BellRing
+              className={`h-4 w-4 ${
+                followUpAlerts.length > 0 ? 'text-amber-700' : 'text-[#1E3A8A]'
+              }`}
+            />
+            <h2 className="text-sm font-bold text-slate-900">
+              フォロー予定の顧客・元請けリマインダー（期限超過〜14日以内）
+            </h2>
+            <span
+              className={`rounded-full px-2 py-0.5 text-xs font-bold tabular-nums ${
+                followUpAlerts.length > 0
+                  ? 'bg-amber-100 text-amber-900'
+                  : 'bg-slate-200 text-slate-600'
+              }`}
+            >
+              {followUpAlerts.length}件
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('sales-master')}
+            className="inline-flex items-center gap-1 text-xs font-semibold text-[#1E3A8A] hover:underline"
+          >
+            顧客一覧へ
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {followUpAlerts.length === 0 ? (
+          <div className="px-4 py-3 text-xs text-slate-500 sm:px-5">
+            現在、期限超過または14日以内にフォロー予定の顧客・元請けはありません。
+          </div>
+        ) : (
+          <div className="grid gap-2.5 p-3.5 sm:grid-cols-2 lg:grid-cols-3 sm:p-4">
+            {followUpAlerts.map(({ customer, alert, referralStats, referrer }) => (
+              <div
+                key={customer.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => setDetailCustomerId(customer.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setDetailCustomerId(customer.id);
+                  }
+                }}
+                className="flex cursor-pointer flex-col justify-between gap-2 rounded-lg border border-slate-200 bg-white p-3 text-left transition-colors hover:border-[#1E3A8A] hover:bg-slate-50/60"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <FollowUpBadge info={alert} />
+                      <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700">
+                        {customer.attribute === '法人' ? '法人元請け' : customer.attribute}
+                      </span>
+                      {customer.repeatPotential && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                            customer.repeatPotential === '高'
+                              ? 'border-[#1E3A8A]/30 bg-blue-50 text-[#1E3A8A]'
+                              : 'border-slate-200 bg-white text-slate-600'
+                          }`}
+                        >
+                          見込み:{customer.repeatPotential}
+                        </span>
+                      )}
+                    </div>
+                    {customer.nextFollowUpDate && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 tabular-nums">
+                        <CalendarClock className="h-3 w-3" />
+                        {formatDateJP(customer.nextFollowUpDate)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-sm font-bold text-slate-900">
+                      {customer.name}
+                    </span>
+                    {customer.area && (
+                      <span className="text-[11px] text-slate-500">{customer.area}</span>
+                    )}
+                  </div>
+
+                  {(customer.followUpReason || customer.futureMemo) && (
+                    <p className="line-clamp-2 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700">
+                      {customer.followUpReason || customer.futureMemo}
+                    </p>
+                  )}
+
+                  {(referrer || (referralStats && referralStats.referredCustomerCount > 0)) && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                      {referrer && <span>紹介元：{referrer.name}</span>}
+                      {referralStats && referralStats.referredCustomerCount > 0 && (
+                        <span className="font-semibold text-[#1E3A8A]">
+                          紹介実績 {referralStats.referredCustomerCount}件（
+                          {formatSignedYen(referralStats.referredGrossProfit)}）
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2">
+                  <div className="flex items-center gap-1.5">
+                    {customer.phone && (
+                      <a
+                        href={`tel:${customer.phone}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="inline-flex min-h-[30px] items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-[#1E3A8A] hover:bg-slate-50"
+                      >
+                        <Phone className="h-3 w-3" />
+                        発信
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingFollowUpCustomer(customer);
+                      }}
+                      className="min-h-[30px] rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      編集
+                    </button>
+                  </div>
+                  <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[#1E3A8A]">
+                    詳細を開く
+                    <ArrowRight className="h-3 w-3" />
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* KPI 6カード */}
       <section className="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6" aria-label="KPIサマリー">
@@ -599,6 +831,22 @@ export function DashboardPage({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+              {PERIOD_PRESETS.map((preset) => (
+                <button
+                  key={`funnel_${preset.value}`}
+                  type="button"
+                  onClick={() => setSelectedMonth(preset.value)}
+                  className={`min-h-[30px] rounded-md px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                    selectedMonth === preset.value
+                      ? 'bg-[#1E3A8A] text-white'
+                      : 'text-slate-600 hover:bg-white'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               onClick={() => setShowAllChannels((v) => !v)}
@@ -688,7 +936,12 @@ export function DashboardPage({
                     </span>
                   </td>
                   <td className="px-3 py-3 text-right tabular-nums text-slate-700 whitespace-nowrap">
-                    {formatYen(row.marketingCost)}
+                    <div>{formatYen(row.marketingCost)}</div>
+                    {row.totalVolume > 0 && (
+                      <div className="text-[10px] font-normal text-slate-400">
+                        {row.totalVolume.toLocaleString('ja-JP')}件/回
+                      </div>
+                    )}
                   </td>
                   <td className="px-3 py-3 text-right tabular-nums text-slate-700 whitespace-nowrap">
                     {row.cpa !== null ? formatYen(row.cpa) : '-'}
@@ -740,7 +993,12 @@ export function DashboardPage({
                   </span>
                 </td>
                 <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
-                  {formatYen(funnelSummary.totals.marketingCost)}
+                  <div>{formatYen(funnelSummary.totals.marketingCost)}</div>
+                  {funnelSummary.totals.totalVolume > 0 && (
+                    <div className="text-[10px] font-normal text-slate-500">
+                      計 {funnelSummary.totals.totalVolume.toLocaleString('ja-JP')}件/回
+                    </div>
+                  )}
                 </td>
                 <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
                   {funnelSummary.totals.cpa !== null
@@ -815,6 +1073,11 @@ export function DashboardPage({
                     {formatYen(row.marketingCost)} /{' '}
                     {row.cpa !== null ? formatYen(row.cpa) : '-'}
                   </div>
+                  {row.totalVolume > 0 && (
+                    <div className="text-[10px] text-slate-400">
+                      数量 {row.totalVolume.toLocaleString('ja-JP')}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -822,16 +1085,16 @@ export function DashboardPage({
         </div>
       </section>
 
-      {/* 中段 2カラム：顧客属性別パフォーマンス & 見込み・リピートアラート */}
+      {/* 中段 2カラム：顧客属性別パフォーマンス & 紹介実績・重点フォロー顧客 */}
       <div className="grid gap-6 lg:grid-cols-12">
         {/* 顧客属性別パフォーマンス集計 */}
-        <section className="rounded-xl border border-slate-200 bg-white lg:col-span-6">
+        <section className="rounded-xl border border-slate-200 bg-white lg:col-span-7">
           <div className="border-b border-slate-200 px-4 py-3.5 sm:px-5">
             <h2 className="text-sm font-bold text-slate-900 sm:text-base">
               顧客属性別パフォーマンス
             </h2>
             <p className="text-xs text-slate-500">
-              顧客タイプ別の成約率と1訪問あたり平均粗利を比較
+              顧客タイプ別の件数・成約率・平均最終粗利・総粗利構成比を比較
             </p>
           </div>
 
@@ -840,9 +1103,10 @@ export function DashboardPage({
               <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500">
                 <tr>
                   <th className="px-4 py-2.5">顧客属性</th>
-                  <th className="px-2.5 py-2.5 text-right">訪問 / 成約</th>
+                  <th className="px-2.5 py-2.5 text-right">件数</th>
                   <th className="px-2.5 py-2.5 text-right">成約率</th>
-                  <th className="px-4 py-2.5 text-right">1訪問平均粗利</th>
+                  <th className="px-2.5 py-2.5 text-right">平均最終粗利</th>
+                  <th className="px-4 py-2.5 text-right">総粗利構成比</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
@@ -854,23 +1118,37 @@ export function DashboardPage({
                       </span>
                     </td>
                     <td className="px-2.5 py-2.5 text-right tabular-nums text-slate-700 whitespace-nowrap">
-                      {row.visitCount}件 / <strong>{row.contractCount}件</strong>
+                      <div className="font-semibold text-slate-900">{row.dealCount}件</div>
+                      <div className="text-[10px] text-slate-400">
+                        訪問{row.visitCount}・成約{row.contractCount}
+                      </div>
                     </td>
                     <td className="px-2.5 py-2.5 text-right tabular-nums font-semibold text-slate-900 whitespace-nowrap">
                       {row.closingRate !== null ? `${row.closingRate.toFixed(0)}%` : '-'}
                     </td>
                     <td
-                      className={`px-4 py-2.5 text-right font-bold tabular-nums whitespace-nowrap ${
-                        row.avgGrossProfitPerVisit === null
+                      className={`px-2.5 py-2.5 text-right font-bold tabular-nums whitespace-nowrap ${
+                        row.avgGrossProfit === null
                           ? 'text-slate-400'
-                          : row.avgGrossProfitPerVisit < 0
+                          : row.avgGrossProfit < 0
                             ? 'text-red-600'
                             : 'text-[#1E3A8A]'
                       }`}
                     >
-                      {row.avgGrossProfitPerVisit !== null
-                        ? formatSignedYen(row.avgGrossProfitPerVisit)
-                        : '-'}
+                      {row.avgGrossProfit !== null ? formatSignedYen(row.avgGrossProfit) : '-'}
+                    </td>
+                    <td className="px-4 py-2.5 text-right tabular-nums whitespace-nowrap">
+                      <div className="font-semibold text-slate-900">
+                        {row.profitSharePercent.toFixed(1)}%
+                      </div>
+                      <div className="ml-auto mt-1 h-1.5 w-16 overflow-hidden rounded-full bg-slate-100">
+                        <div
+                          className="h-full rounded-full bg-[#1E3A8A]"
+                          style={{
+                            width: `${Math.max(0, Math.min(100, row.profitSharePercent))}%`,
+                          }}
+                        />
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -879,23 +1157,18 @@ export function DashboardPage({
           </div>
         </section>
 
-        {/* 見込み・リピートアラート */}
-        <section className="rounded-xl border border-slate-200 bg-white lg:col-span-6">
+        {/* 紹介実績・重点フォロー顧客（ワンタップで詳細モーダル） */}
+        <section className="rounded-xl border border-slate-200 bg-white lg:col-span-5">
           <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3.5 sm:px-5">
             <div>
               <div className="flex items-center gap-1.5">
-                <BellRing className="h-4 w-4 text-[#1E3A8A]" />
+                <Share2 className="h-4 w-4 text-[#1E3A8A]" />
                 <h2 className="text-sm font-bold text-slate-900 sm:text-base">
-                  見込み・リピートアラート
+                  紹介実績・重点フォロー顧客
                 </h2>
-                {followUpAlerts.length > 0 && (
-                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-800 tabular-nums">
-                    {followUpAlerts.length}件
-                  </span>
-                )}
               </div>
               <p className="text-xs text-slate-500">
-                次回連絡予定日が14日以内または期限超過の顧客
+                紹介元や見込み度「高」の重要顧客・元請け（タップで詳細）
               </p>
             </div>
             <button
@@ -908,73 +1181,53 @@ export function DashboardPage({
             </button>
           </div>
 
-          {followUpAlerts.length === 0 ? (
+          {topReferralCustomers.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
-              直近14日以内に連絡予定の顧客はありません。
+              顧客詳細から「紹介元」や「リピート見込み度」を登録すると集計されます。
             </div>
           ) : (
             <div className="divide-y divide-slate-200">
-              {followUpAlerts.map(({ customer, alert }) => (
-                <div key={customer.id} className="space-y-2 px-4 py-3.5 sm:px-5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+              {topReferralCustomers.map(({ customer, stats, alert }) => (
+                <button
+                  key={customer.id}
+                  type="button"
+                  onClick={() => setDetailCustomerId(customer.id)}
+                  className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-slate-50 sm:px-5"
+                >
+                  <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <FollowUpBadge info={alert} />
-                      <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700">
+                      <span className="truncate text-sm font-bold text-slate-900">
+                        {customer.name}
+                      </span>
+                      <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
                         {customer.attribute === '法人' ? '法人元請け' : customer.attribute}
                       </span>
-                      {customer.nextFollowUpDate && (
-                        <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-                          <CalendarClock className="h-3 w-3" />
-                          予定 {formatDateJP(customer.nextFollowUpDate)}
+                      {customer.repeatPotential === '高' && (
+                        <span className="rounded border border-[#1E3A8A]/30 bg-blue-50 px-1.5 py-0.5 text-[10px] font-bold text-[#1E3A8A]">
+                          見込み高
                         </span>
                       )}
                     </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <div className="text-sm font-bold text-slate-900">
-                      {customer.name}
-                      {customer.area && (
-                        <span className="ml-2 text-xs font-normal text-slate-500">
-                          {customer.area}
-                        </span>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                      {customer.followUpReason && (
+                        <span className="truncate">{customer.followUpReason}</span>
+                      )}
+                      {(alert.alertLevel === 'overdue' || alert.alertLevel === 'due-soon') && (
+                        <FollowUpBadge info={alert} />
                       )}
                     </div>
-                    {customer.phone && (
-                      <a
-                        href={`tel:${customer.phone}`}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#1E3A8A] hover:underline"
-                      >
-                        <Phone className="h-3 w-3" />
-                        {customer.phone}
-                      </a>
-                    )}
                   </div>
-
-                  {customer.futureMemo && (
-                    <p className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700">
-                      {customer.futureMemo}
-                    </p>
-                  )}
-
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setEditingFollowUpCustomer(customer)}
-                      className="min-h-[34px] rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                    >
-                      連絡日更新
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setNewDealCustomerId(customer.id)}
-                      className="inline-flex min-h-[34px] items-center gap-1 rounded-md bg-[#1E3A8A] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#172D6B]"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      新規案件作成
-                    </button>
+                  <div className="shrink-0 text-right tabular-nums">
+                    <div className="text-xs font-bold text-[#1E3A8A]">
+                      紹介 {stats.referredCustomerCount}名
+                    </div>
+                    <div className="text-[11px] font-semibold text-slate-700">
+                      {stats.referredDealCount > 0
+                        ? formatSignedYen(stats.referredGrossProfit)
+                        : '-'}
+                    </div>
                   </div>
-                </div>
+                </button>
               ))}
             </div>
           )}
@@ -1201,7 +1454,19 @@ export function DashboardPage({
       <MarketingCostModal
         isOpen={costModalOpen}
         onClose={() => setCostModalOpen(false)}
-        initialMonthKey={selectedMonth}
+        initialMonthKey={resolveEditableMonthKey(selectedMonth)}
+      />
+
+      <CustomerDetailModal
+        isOpen={Boolean(detailCustomerId)}
+        customerId={detailCustomerId}
+        onClose={() => setDetailCustomerId(null)}
+        onSelectCustomerId={(id) => setDetailCustomerId(id)}
+        onOpenDealDetail={onOpenDealDetail}
+        onCreateDealForCustomer={(id) => {
+          setDetailCustomerId(null);
+          setNewDealCustomerId(id);
+        }}
       />
 
       <CustomerFormModal
