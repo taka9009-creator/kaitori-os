@@ -65,27 +65,91 @@ export function downloadCsvFile(filename: string, csvContent: string): void {
 }
 
 // =============================================================================
-// 1. 古物台帳用CSV
+// 日付・ファイル名・絞り込み共通ヘルパー
+// =============================================================================
+
+function isDateInRange(dateStr: string, fromDate?: string, toDate?: string): boolean {
+  if (!dateStr) return false;
+  if (fromDate && dateStr < fromDate) return false;
+  if (toDate && dateStr > toDate) return false;
+  return true;
+}
+
+function daysBetweenISO(startISO: string, endISO: string): number | null {
+  const m1 = /^(\d{4})-(\d{2})-(\d{2})$/.exec(startISO.trim());
+  const m2 = /^(\d{4})-(\d{2})-(\d{2})$/.exec(endISO.trim());
+  if (!m1 || !m2) return null;
+  const d1 = new Date(Number(m1[1]), Number(m1[2]) - 1, Number(m1[3]));
+  const d2 = new Date(Number(m2[1]), Number(m2[2]) - 1, Number(m2[3]));
+  return Math.max(0, Math.floor((d2.getTime() - d1.getTime()) / 86_400_000));
+}
+
+function isFullMonthRange(fromDate: string, toDate: string): boolean {
+  if (!/^\d{4}-\d{2}-01$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+    return false;
+  }
+  if (fromDate.slice(0, 7) !== toDate.slice(0, 7)) return false;
+  const year = Number(toDate.slice(0, 4));
+  const month = Number(toDate.slice(5, 7));
+  const lastDay = new Date(year, month, 0).getDate();
+  return Number(toDate.slice(8, 10)) === lastDay;
+}
+
+/**
+ * 出力ファイル名用の対象期間スラッグを生成する（例：202611 / 2026 / 20261101_20261115 / all）。
+ */
+export function formatCsvPeriodSlug(fromDate?: string, toDate?: string): string {
+  const from = (fromDate ?? '').trim();
+  const to = (toDate ?? '').trim();
+  if (!from && !to) return 'all';
+  if (from && to) {
+    if (isFullMonthRange(from, to)) {
+      return from.slice(0, 7).replace('-', '');
+    }
+    if (
+      /^\d{4}-01-01$/.test(from) &&
+      /^\d{4}-12-31$/.test(to) &&
+      from.slice(0, 4) === to.slice(0, 4)
+    ) {
+      return from.slice(0, 4);
+    }
+    return `${from.replace(/-/g, '')}_${to.replace(/-/g, '')}`;
+  }
+  if (from) return `from_${from.replace(/-/g, '')}`;
+  return `to_${to.replace(/-/g, '')}`;
+}
+
+// =============================================================================
+// 1. 古物台帳・税務調査対応CSV
 // =============================================================================
 
 export const KOBUTSU_LEDGER_HEADERS = [
-  '取引日',
-  '取引区分',
-  '紙伝票No.',
+  '買取日',
+  '紙伝票No',
+  '案件種別',
   '古物13区分',
   '品名・特徴',
-  '数量/重量',
-  '買取金額',
-  '相手方区分',
-  '相手方氏名/社名',
-  '住所エリア',
-  '本人確認済フラグ',
-  'クーリングオフ書面交付フラグ',
+  '登録単位(単品/山/kg)',
+  '数量・重量',
+  '状態ランク',
+  '個別仕入配賦額',
+  '案件総買取額',
+  '相手方区分(個人/法人)',
+  '相手方氏名・社名',
+  '相手方住所エリア',
+  '所有権区分',
+  '本人確認済',
+  'クーリングオフ書面交付',
+  '真贋チェック',
+  '売却ステータス',
   '売却日',
-  '売却先',
-  '売却金額',
-  '取引ID（匿名配送対応）',
+  '売却先販路',
+  '売却金額(税込)',
+  '取引ID・明細No(匿名配送対応)',
+  '備考',
 ] as const;
+
+export type KobutsuLedgerFilterMode = 'all' | 'sold_only' | 'unsold_only' | 'high_value_10k';
 
 export interface KobutsuLedgerCsvOptions {
   customers: Customer[];
@@ -94,19 +158,13 @@ export interface KobutsuLedgerCsvOptions {
   sales: Sale[];
   fromDate?: string;
   toDate?: string;
+  filterMode?: KobutsuLedgerFilterMode;
   includeNonKobutsu?: boolean;
 }
 
 export interface KobutsuLedgerCsvResult {
   csv: string;
   rowCount: number;
-}
-
-function isDateInRange(dateStr: string, fromDate?: string, toDate?: string): boolean {
-  if (!dateStr) return false;
-  if (fromDate && dateStr < fromDate) return false;
-  if (toDate && dateStr > toDate) return false;
-  return true;
 }
 
 export function buildKobutsuLedgerCsv({
@@ -116,6 +174,7 @@ export function buildKobutsuLedgerCsv({
   sales,
   fromDate = '',
   toDate = '',
+  filterMode = 'all',
   includeNonKobutsu = true,
 }: KobutsuLedgerCsvOptions): KobutsuLedgerCsvResult {
   const customerMap = new Map(customers.map((c) => [c.id, c]));
@@ -158,6 +217,7 @@ export function buildKobutsuLedgerCsv({
     const customer = deal ? customerMap.get(deal.customerId) : undefined;
     const acquiredDate = deal?.dealDate ?? item.acquiredDate;
     const slipNo = deal?.slipNo ?? '';
+    const dealType = deal?.dealType ?? (item.dealId ? '' : '雑品プール');
     const dealItemCount = deal ? (dealItemCountMap.get(deal.id) ?? 0) : 0;
 
     let buyAmountCell: string | number = '';
@@ -171,18 +231,34 @@ export function buildKobutsuLedgerCsv({
       item.allocatedBuyPrice === null && deal && dealItemCount > 1
         ? ` [案件一括買取${deal.totalBuyPrice}円の内数]`
         : '';
-    const itemDesc = `${item.name}（ランク${item.conditionRank} / ${item.unitType}）${bulkSuffix}`;
+    const itemDesc = `${item.name}${bulkSuffix}`;
 
     const partyType = customer ? (customer.type === '法人元請け' ? '法人' : '個人') : '';
     const partyName = customer?.name ?? (item.dealId ? '' : '雑品プール');
     const partyArea = customer?.area ?? '';
+    const ownershipType = deal?.compliance.ownershipType ?? '';
     const idFlag = deal ? (deal.compliance.idVerified ? '済' : '未') : '';
     const coFlag = deal ? (deal.compliance.coolingOffChecked ? '済' : '未') : '';
+    const authStatus = item.authenticityStatus ?? '';
 
     const itemSales = salesByItemMap.get(item.id) ?? [];
+    const isSoldItem = itemSales.length > 0 || item.status === '売却済';
+
+    if (filterMode === 'sold_only' && !isSoldItem) continue;
+    if (filterMode === 'unsold_only' && isSoldItem) continue;
+
+    const itemBuyNumeric =
+      item.allocatedBuyPrice !== null
+        ? item.allocatedBuyPrice
+        : deal && dealItemCount === 1
+          ? deal.totalBuyPrice
+          : 0;
 
     if (itemSales.length === 0) {
       if (hasDateFilter && !isDateInRange(acquiredDate, fromDate, toDate)) {
+        continue;
+      }
+      if (filterMode === 'high_value_10k' && itemBuyNumeric < 10000) {
         continue;
       }
       sortableRows.push({
@@ -191,21 +267,28 @@ export function buildKobutsuLedgerCsv({
         sortSaleDate: '',
         cells: [
           acquiredDate,
-          '買受',
           slipNo,
+          dealType,
           item.kobutsuCategory,
           itemDesc,
+          item.unitType,
           item.quantityOrWeight,
+          item.conditionRank,
           buyAmountCell,
+          deal ? deal.totalBuyPrice : '',
           partyType,
           partyName,
           partyArea,
+          ownershipType,
           idFlag,
           coFlag,
+          authStatus,
+          item.status,
           '',
           '',
           '',
           '',
+          item.staffInstruction,
         ],
       });
     } else {
@@ -217,27 +300,47 @@ export function buildKobutsuLedgerCsv({
         ) {
           return;
         }
+        if (
+          filterMode === 'high_value_10k' &&
+          itemBuyNumeric < 10000 &&
+          sale.salePrice < 10000
+        ) {
+          return;
+        }
+        const remarkParts = [
+          idx > 0 ? `[分割売却${idx + 1}件目]` : '',
+          sale.note,
+          item.staffInstruction,
+        ].filter(Boolean);
+
         sortableRows.push({
           sortDate: acquiredDate,
           sortSlip: slipNo,
           sortSaleDate: sale.soldDate,
           cells: [
             acquiredDate,
-            '買受/売却',
             slipNo,
+            dealType,
             item.kobutsuCategory,
             itemDesc,
+            item.unitType,
             item.quantityOrWeight,
+            item.conditionRank,
             idx === 0 ? buyAmountCell : '',
+            idx === 0 && deal ? deal.totalBuyPrice : '',
             partyType,
             partyName,
             partyArea,
+            ownershipType,
             idFlag,
             coFlag,
+            authStatus,
+            item.status,
             sale.soldDate,
             sale.actualChannel,
             sale.salePrice,
             sale.transactionId,
+            remarkParts.join(' / '),
           ],
         });
       });
@@ -245,10 +348,13 @@ export function buildKobutsuLedgerCsv({
   }
 
   // 商品紐づけなしの単体売上（雑品プール売上等）
-  if (includeNonKobutsu) {
+  if (includeNonKobutsu && filterMode !== 'unsold_only') {
     for (const sale of sales) {
       if (sale.itemId !== null) continue;
       if (hasDateFilter && !isDateInRange(sale.soldDate, fromDate, toDate)) {
+        continue;
+      }
+      if (filterMode === 'high_value_10k' && sale.salePrice < 10000) {
         continue;
       }
       const deal = sale.dealId ? dealMap.get(sale.dealId) : undefined;
@@ -259,21 +365,28 @@ export function buildKobutsuLedgerCsv({
         sortSaleDate: sale.soldDate,
         cells: [
           sale.soldDate,
-          '売却',
           deal?.slipNo ?? '',
+          deal?.dealType ?? '雑品プール',
           '古物対象外・廃品',
           sale.note || '雑品プール一括売上',
+          '',
+          '',
+          '',
           '',
           '',
           customer ? (customer.type === '法人元請け' ? '法人' : '個人') : '',
           customer?.name ?? '雑品プール',
           customer?.area ?? '',
+          deal?.compliance.ownershipType ?? '',
           '',
           '',
+          '',
+          '売却済',
           sale.soldDate,
           sale.actualChannel,
           sale.salePrice,
           sale.transactionId,
+          sale.note,
         ],
       });
     }
@@ -301,31 +414,32 @@ export function buildKobutsuLedgerCsv({
 
 export const DEAL_PROFIT_TAX_HEADERS = [
   '案件日',
-  '紙伝票No.',
+  '紙伝票No',
   'ステータス',
   '案件種別',
-  '顧客名/社名',
-  '相手方区分',
+  '顧客名',
   '集客経路',
-  '総買取額',
+  '総買取支払額',
   '商品売上合計',
   '紹介料収入',
-  '総売上',
-  '販売手数料',
-  '送料',
-  '移動・交通費',
-  'その他諸経費',
-  '移動・諸経費計',
+  '総収入',
+  '販売手数料合計',
+  '送料・市場費合計',
+  '移動経費',
+  'その他経費',
   '最終粗利',
+  '粗利率(%)',
 ] as const;
+
+export type DealProfitTaxFilterMode = 'all' | 'contract_only' | 'high_value_10k' | 'deficit_only';
 
 export interface DealProfitTaxCsvOptions {
   customers: Customer[];
   deals: Deal[];
   sales: Sale[];
-  periodMode: 'month' | 'year' | 'all';
-  monthKey: string;
-  year: string;
+  fromDate?: string;
+  toDate?: string;
+  filterMode?: DealProfitTaxFilterMode;
 }
 
 export interface DealProfitTaxCsvResult {
@@ -336,33 +450,39 @@ export interface DealProfitTaxCsvResult {
   totalGrossProfit: number;
 }
 
-function matchesTaxPeriod(
-  isoDate: string,
-  periodMode: 'month' | 'year' | 'all',
-  monthKey: string,
-  year: string,
-): boolean {
-  if (periodMode === 'all') return true;
-  if (periodMode === 'month') return isoDate.startsWith(`${monthKey}-`);
-  return isoDate.startsWith(`${year}-`);
-}
-
 export function buildDealProfitTaxCsv({
   customers,
   deals,
   sales,
-  periodMode,
-  monthKey,
-  year,
+  fromDate = '',
+  toDate = '',
+  filterMode = 'all',
 }: DealProfitTaxCsvOptions): DealProfitTaxCsvResult {
   const customerMap = new Map(customers.map((c) => [c.id, c]));
+  const hasDateFilter = Boolean(fromDate || toDate);
 
-  const targetDeals = [...deals]
-    .filter((d) => matchesTaxPeriod(d.dealDate, periodMode, monthKey, year))
-    .sort((a, b) => a.dealDate.localeCompare(b.dealDate) || a.slipNo.localeCompare(b.slipNo));
+  const evaluatedDeals = [...deals]
+    .filter((d) => (!hasDateFilter ? true : isDateInRange(d.dealDate, fromDate, toDate)))
+    .map((deal) => ({
+      deal,
+      fin: calculateDealFinancials(deal, sales),
+    }))
+    .filter(({ deal, fin }) => {
+      if (filterMode === 'contract_only') return deal.status === '成約';
+      if (filterMode === 'high_value_10k') {
+        return deal.totalBuyPrice >= 10000 || fin.cumulativeRevenue >= 10000;
+      }
+      if (filterMode === 'deficit_only') return fin.grossProfit < 0;
+      return true;
+    })
+    .sort(
+      (a, b) =>
+        a.deal.dealDate.localeCompare(b.deal.dealDate) ||
+        a.deal.slipNo.localeCompare(b.deal.slipNo),
+    );
 
-  const poolSales = sales.filter(
-    (s) => s.dealId === null && matchesTaxPeriod(s.soldDate, periodMode, monthKey, year),
+  const rawPoolSales = sales.filter(
+    (s) => s.dealId === null && (!hasDateFilter || isDateInRange(s.soldDate, fromDate, toDate)),
   );
 
   const rows: Array<Array<string | number>> = [];
@@ -375,13 +495,14 @@ export function buildDealProfitTaxCsv({
   let sumShipping = 0;
   let sumTravel = 0;
   let sumOtherExpense = 0;
-  let sumTotalExpenses = 0;
   let sumGrossProfit = 0;
 
-  for (const deal of targetDeals) {
+  for (const { deal, fin } of evaluatedDeals) {
     const customer = customerMap.get(deal.customerId);
-    const fin = calculateDealFinancials(deal, sales);
-    const allExpenses = deal.travelCost + deal.otherExpense + fin.totalSalesFee + fin.totalSalesShipping;
+    const marginRate: number | '' =
+      fin.cumulativeRevenue > 0
+        ? Number(((fin.grossProfit / fin.cumulativeRevenue) * 100).toFixed(1))
+        : '';
 
     sumBuyPrice += deal.totalBuyPrice;
     sumItemSales += fin.salesTotal;
@@ -391,7 +512,6 @@ export function buildDealProfitTaxCsv({
     sumShipping += fin.totalSalesShipping;
     sumTravel += deal.travelCost;
     sumOtherExpense += deal.otherExpense;
-    sumTotalExpenses += allExpenses;
     sumGrossProfit += fin.grossProfit;
 
     rows.push([
@@ -400,7 +520,6 @@ export function buildDealProfitTaxCsv({
       deal.status,
       deal.dealType,
       customer?.name ?? '不明顧客',
-      customer?.type ?? '',
       customer?.channel ?? '',
       deal.totalBuyPrice,
       fin.salesTotal,
@@ -410,57 +529,70 @@ export function buildDealProfitTaxCsv({
       fin.totalSalesShipping,
       deal.travelCost,
       deal.otherExpense,
-      allExpenses,
       fin.grossProfit,
+      marginRate,
     ]);
   }
 
-  if (poolSales.length > 0) {
-    const poolSalePrice = poolSales.reduce((acc, s) => acc + s.salePrice, 0);
-    const poolFee = poolSales.reduce((acc, s) => acc + s.fee, 0);
-    const poolShipping = poolSales.reduce((acc, s) => acc + s.shippingCost, 0);
-    const poolExpenses = poolFee + poolShipping;
-    const poolProfit = poolSalePrice - poolExpenses;
+  let includedPoolCount = 0;
+  if (rawPoolSales.length > 0) {
+    const filteredPoolSales =
+      filterMode === 'high_value_10k'
+        ? rawPoolSales.filter((s) => s.salePrice >= 10000)
+        : rawPoolSales;
 
-    sumItemSales += poolSalePrice;
-    sumRevenue += poolSalePrice;
-    sumFee += poolFee;
-    sumShipping += poolShipping;
-    sumTotalExpenses += poolExpenses;
-    sumGrossProfit += poolProfit;
+    if (filteredPoolSales.length > 0) {
+      const poolSalePrice = filteredPoolSales.reduce((acc, s) => acc + s.salePrice, 0);
+      const poolFee = filteredPoolSales.reduce((acc, s) => acc + s.fee, 0);
+      const poolShipping = filteredPoolSales.reduce((acc, s) => acc + s.shippingCost, 0);
+      const poolProfit = poolSalePrice - poolFee - poolShipping;
 
-    const poolDateLabel =
-      periodMode === 'month' ? monthKey : periodMode === 'year' ? year : '全期間';
+      const shouldIncludePool = filterMode === 'deficit_only' ? poolProfit < 0 : true;
+      if (shouldIncludePool) {
+        includedPoolCount = filteredPoolSales.length;
+        const poolMargin: number | '' =
+          poolSalePrice > 0 ? Number(((poolProfit / poolSalePrice) * 100).toFixed(1)) : '';
+        const poolPeriodLabel = hasDateFilter
+          ? `${fromDate || ''}〜${toDate || ''}`
+          : '全期間';
 
-    rows.push([
-      poolDateLabel,
-      '',
-      '確定',
-      '雑品プール',
-      `雑品プール（案件外合算・${poolSales.length}件）`,
-      '',
-      '',
-      0,
-      poolSalePrice,
-      0,
-      poolSalePrice,
-      poolFee,
-      poolShipping,
-      0,
-      0,
-      poolExpenses,
-      poolProfit,
-    ]);
+        sumItemSales += poolSalePrice;
+        sumRevenue += poolSalePrice;
+        sumFee += poolFee;
+        sumShipping += poolShipping;
+        sumGrossProfit += poolProfit;
+
+        rows.push([
+          poolPeriodLabel,
+          '',
+          '確定',
+          '案件外・雑品プール合算行',
+          `案件外・雑品プール合算（${filteredPoolSales.length}件）`,
+          '',
+          0,
+          poolSalePrice,
+          0,
+          poolSalePrice,
+          poolFee,
+          poolShipping,
+          0,
+          0,
+          poolProfit,
+          poolMargin,
+        ]);
+      }
+    }
   }
 
   if (rows.length > 0) {
+    const totalMargin: number | '' =
+      sumRevenue > 0 ? Number(((sumGrossProfit / sumRevenue) * 100).toFixed(1)) : '';
     rows.push([
-      '合計',
+      '期間合計',
       '',
       '',
       '',
-      `案件 ${targetDeals.length}件${poolSales.length > 0 ? ` + 雑品売上 ${poolSales.length}件` : ''}`,
-      '',
+      `案件 ${evaluatedDeals.length}件${includedPoolCount > 0 ? ` + 雑品プール ${includedPoolCount}件` : ''}`,
       '',
       sumBuyPrice,
       sumItemSales,
@@ -470,49 +602,52 @@ export function buildDealProfitTaxCsv({
       sumShipping,
       sumTravel,
       sumOtherExpense,
-      sumTotalExpenses,
       sumGrossProfit,
+      totalMargin,
     ]);
   }
 
   return {
     csv: buildBomCsv(DEAL_PROFIT_TAX_HEADERS, rows),
-    dealCount: targetDeals.length,
-    poolSalesCount: poolSales.length,
+    dealCount: evaluatedDeals.length,
+    poolSalesCount: includedPoolCount,
     totalRevenue: sumRevenue,
     totalGrossProfit: sumGrossProfit,
   };
 }
 
 // =============================================================================
-// 3. 滞留在庫棚卸CSV
+// 3. 滞留在庫・棚卸評価CSV
 // =============================================================================
 
 export const INVENTORY_VALUATION_HEADERS = [
-  '棚卸基準日',
   '仕入日',
-  '経過日数',
-  '滞留アラート',
-  '保管場所',
-  '予定出口',
-  'ステータス',
+  '紙伝票No',
+  '品名・特徴',
   '古物13区分',
-  '品名・山',
-  '単位区分',
-  '数量/重量',
-  '状態ランク',
+  '予定出口',
+  '現在ステータス',
+  '保管場所',
+  '未出品滞留日数',
+  '販売滞留日数',
   '個別仕入配賦額',
   'パート出品指示メモ',
-  '案件・顧客',
-  '紙伝票No.',
+  '担当者',
 ] as const;
 
+export type InventoryValuationFilterMode =
+  | 'all'
+  | 'stagnant_only'
+  | 'unlisted_only'
+  | 'high_value_10k';
+
 export interface InventoryValuationCsvOptions {
-  customers: Customer[];
   deals: Deal[];
   items: Item[];
-  sales: Sale[];
-  asOfDate?: string;
+  fromDate?: string;
+  toDate?: string;
+  filterMode?: InventoryValuationFilterMode;
+  referenceDate?: string;
 }
 
 export interface InventoryValuationCsvResult {
@@ -523,25 +658,18 @@ export interface InventoryValuationCsvResult {
 }
 
 export function buildInventoryValuationCsv({
-  customers,
   deals,
   items,
-  sales,
-  asOfDate = todayISO(),
+  fromDate = '',
+  toDate = '',
+  filterMode = 'all',
+  referenceDate = todayISO(),
 }: InventoryValuationCsvOptions): InventoryValuationCsvResult {
-  const customerMap = new Map(customers.map((c) => [c.id, c]));
   const dealMap = new Map(deals.map((d) => [d.id, d]));
-
-  const salesByItemMap = new Map<string, Sale[]>();
-  for (const sale of sales) {
-    if (!sale.itemId) continue;
-    const list = salesByItemMap.get(sale.itemId) ?? [];
-    list.push(sale);
-    salesByItemMap.set(sale.itemId, list);
-  }
+  const hasDateFilter = Boolean(fromDate || toDate);
 
   interface SortableStockRow {
-    elapsedDays: number;
+    sortDays: number;
     acquiredDate: string;
     cells: Array<string | number>;
   }
@@ -551,51 +679,72 @@ export function buildInventoryValuationCsv({
   let alertCount = 0;
 
   for (const item of items) {
-    if (item.acquiredDate > asOfDate) continue;
-    if (item.status === '処分・廃棄') continue;
+    if (item.status === '売却済' || item.status === '処分・廃棄') continue;
 
-    const itemSales = salesByItemMap.get(item.id) ?? [];
-    const soldBeforeOrOnAsOf = itemSales.some((s) => s.soldDate <= asOfDate);
-    if (soldBeforeOrOnAsOf) continue;
-    if (item.status === '売却済' && itemSales.length === 0) continue;
+    const deal = item.dealId ? dealMap.get(item.dealId) : undefined;
+    const acquiredDate = deal?.dealDate ?? item.acquiredDate;
+    if (hasDateFilter && !isDateInRange(acquiredDate, fromDate, toDate)) {
+      continue;
+    }
 
-    // 基準日時点では未売却だった在庫（後に売れた品は「出品中」として経過日数を評価）
-    const effectiveStatus = item.status === '売却済' ? '出品中' : item.status;
-    const stagnation = calculateStagnation({ ...item, status: effectiveStatus }, asOfDate);
-    const elapsedDays = stagnation.days ?? 0;
+    const stagnation = calculateStagnation(item, referenceDate);
+
+    if (filterMode === 'stagnant_only' && stagnation.alertLevel === 'none') {
+      continue;
+    }
+    if (
+      filterMode === 'unlisted_only' &&
+      item.status !== '未仕分け' &&
+      item.status !== '出品準備中'
+    ) {
+      continue;
+    }
+    if (filterMode === 'high_value_10k' && (item.allocatedBuyPrice ?? 0) < 10000) {
+      continue;
+    }
+
+    const unlistedDays: number | '' =
+      item.status === '未仕分け' || item.status === '出品準備中'
+        ? (daysBetweenISO(acquiredDate, referenceDate) ?? '')
+        : '';
+
+    const listedDays: number | '' =
+      item.status === '出品中' && item.listedDate && item.listedDate.trim()
+        ? (daysBetweenISO(item.listedDate.trim(), referenceDate) ?? '')
+        : '';
 
     if (stagnation.alertLevel !== 'none') alertCount += 1;
     if (item.allocatedBuyPrice !== null) totalAllocatedBuyPrice += item.allocatedBuyPrice;
 
-    const deal = item.dealId ? dealMap.get(item.dealId) : undefined;
-    const customer = deal ? customerMap.get(deal.customerId) : undefined;
+    const sortDays =
+      typeof unlistedDays === 'number'
+        ? unlistedDays
+        : typeof listedDays === 'number'
+          ? listedDays
+          : (stagnation.days ?? 0);
 
     sortableRows.push({
-      elapsedDays,
-      acquiredDate: item.acquiredDate,
+      sortDays,
+      acquiredDate,
       cells: [
-        asOfDate,
-        item.acquiredDate,
-        elapsedDays,
-        stagnation.label ?? '',
-        item.storageLocation,
-        item.targetChannel,
-        effectiveStatus,
+        acquiredDate,
+        deal?.slipNo ?? '',
+        `${item.name}（${item.quantityOrWeight} / ランク${item.conditionRank}）`,
         item.kobutsuCategory,
-        item.name,
-        item.unitType,
-        item.quantityOrWeight,
-        item.conditionRank,
+        item.targetChannel,
+        item.status,
+        item.storageLocation,
+        unlistedDays,
+        listedDays,
         item.allocatedBuyPrice ?? '',
         item.staffInstruction,
-        customer ? customer.name : item.dealId ? '不明顧客' : '雑品プール',
-        deal?.slipNo ?? '',
+        item.assignee?.trim() ?? '',
       ],
     });
   }
 
   sortableRows.sort(
-    (a, b) => b.elapsedDays - a.elapsedDays || a.acquiredDate.localeCompare(b.acquiredDate),
+    (a, b) => b.sortDays - a.sortDays || a.acquiredDate.localeCompare(b.acquiredDate),
   );
 
   return {

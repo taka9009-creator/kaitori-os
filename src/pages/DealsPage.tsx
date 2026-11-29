@@ -6,6 +6,7 @@ import {
   Edit3,
   Phone,
   Plus,
+  Printer,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -48,6 +49,7 @@ import { CustomerDetailModal } from '../components/modals/CustomerDetailModal';
 import { CustomerFormModal } from '../components/modals/CustomerFormModal';
 import { DealFormModal } from '../components/modals/DealFormModal';
 import { ItemFormModal } from '../components/modals/ItemFormModal';
+import { PurchaseReceiptPrintModal } from '../components/modals/PurchaseReceiptPrintModal';
 import { SaleConfirmModal } from '../components/modals/SaleConfirmModal';
 
 interface DealsPageProps {
@@ -61,6 +63,7 @@ export function DealsPage({ selectedDealId, onSelectDealId }: DealsPageProps) {
     deals,
     items,
     sales,
+    settings,
     saveDeal,
     deleteDeal,
     saveItem,
@@ -76,6 +79,7 @@ export function DealsPage({ selectedDealId, onSelectDealId }: DealsPageProps) {
 
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [detailCustomerId, setDetailCustomerId] = useState<string | null>(null);
+  const [printModalOpen, setPrintModalOpen] = useState(false);
 
   const [dealModalOpen, setDealModalOpen] = useState(false);
   const [editingDeal, setEditingDeal] = useState<Deal | null>(null);
@@ -154,7 +158,15 @@ export function DealsPage({ selectedDealId, onSelectDealId }: DealsPageProps) {
             案件一覧へ戻る
           </button>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPrintModalOpen(true)}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#172D6B] sm:text-sm"
+            >
+              <Printer className="h-4 w-4" />
+              買取明細を印刷 / PDF保存
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -650,6 +662,15 @@ export function DealsPage({ selectedDealId, onSelectDealId }: DealsPageProps) {
           onClose={() => setDetailCustomerId(null)}
           onSelectCustomerId={(id) => setDetailCustomerId(id)}
           onOpenDealDetail={(id) => onSelectDealId(id)}
+        />
+
+        <PurchaseReceiptPrintModal
+          isOpen={printModalOpen}
+          onClose={() => setPrintModalOpen(false)}
+          deal={selectedDeal}
+          customer={customer}
+          items={dealItems}
+          settings={settings}
         />
       </div>
     );

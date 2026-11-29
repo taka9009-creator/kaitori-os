@@ -32,8 +32,10 @@ import {
   buildPriceMasterCsv,
   DEAL_PROFIT_TAX_HEADERS,
   EC_GBP_LISTING_HEADERS,
+  formatCsvPeriodSlug,
   INVENTORY_VALUATION_HEADERS,
   KOBUTSU_LEDGER_HEADERS,
+  parseCsvRows,
   parsePriceMasterCsv,
   PRICE_MASTER_CSV_HEADERS,
 } from '../src/utils/csvExport';
@@ -614,7 +616,7 @@ test('buildBomCsv emits UTF-8 BOM, CRLF, and escapes RFC 4180 special characters
   assert.ok(csv.includes('"カメラ, ""F3""","改行\nあり"'));
 });
 
-test('buildKobutsuLedgerCsv outputs 16 required columns with buy/sell match, transactionId, and period filter', () => {
+test('buildKobutsuLedgerCsv outputs 23 required columns with split multi-sales, unsold blanks, and filter modes', () => {
   const seed = createSeedDataset(new Date(2026, 10, 28));
   const resAll = buildKobutsuLedgerCsv({
     customers: seed.customers,
@@ -625,13 +627,69 @@ test('buildKobutsuLedgerCsv outputs 16 required columns with buy/sell match, tra
   });
 
   assert.ok(resAll.csv.startsWith('\uFEFF'));
-  const lines = resAll.csv.slice(1).trimEnd().split('\r\n');
-  assert.equal(lines[0], KOBUTSU_LEDGER_HEADERS.join(','));
+  assert.equal(KOBUTSU_LEDGER_HEADERS.length, 23);
+  const rows = parseCsvRows(resAll.csv);
+  assert.deepEqual(rows[0], [...KOBUTSU_LEDGER_HEADERS]);
   // 15商品 + 商品紐づけなし雑品プール売上1件 = 16行
   assert.equal(resAll.rowCount, 16);
-  assert.equal(lines.length, 17);
-  // カメラ売却行に取引IDと横並び売却先が含まれる
-  assert.ok(lines.some((l) => l.includes('買受/売却') && l.includes('YA-98412035') && l.includes('64800')));
+  assert.equal(rows.length, 17);
+
+  // カメラ売却行に取引IDと横並び売却先・売却額が含まれる
+  const camRow = rows.find((r) => r[21] === 'YA-98412035');
+  assert.ok(camRow);
+  assert.equal(camRow[19], 'ヤフオク');
+  assert.equal(camRow[20], '64800');
+
+  // 未売却行は売却列(index 18-21)が空欄
+  const unsoldRow = rows.find((r) => r[17] === '未仕分け');
+  assert.ok(unsoldRow);
+  assert.equal(unsoldRow[18], '');
+  assert.equal(unsoldRow[19], '');
+  assert.equal(unsoldRow[20], '');
+  assert.equal(unsoldRow[21], '');
+
+  // 1商品に複数売上が紐づく場合は行を分ける（2行目は仕入配賦・案件総額空欄）
+  const splitSales = [
+    ...seed.sales,
+    {
+      ...seed.sales[0],
+      id: 'sale_split_2',
+      soldDate: '2026-11-27',
+      salePrice: 12000,
+      transactionId: 'SPLIT-02',
+    },
+  ];
+  const resSplit = buildKobutsuLedgerCsv({
+    customers: seed.customers,
+    deals: seed.deals,
+    items: seed.items,
+    sales: splitSales,
+    includeNonKobutsu: true,
+  });
+  assert.equal(resSplit.rowCount, 17);
+  const splitRows = parseCsvRows(resSplit.csv).filter((r) => r[21] === 'YA-98412035' || r[21] === 'SPLIT-02');
+  assert.equal(splitRows.length, 2);
+  assert.ok(splitRows[0][8].length > 0);
+  assert.equal(splitRows[1][8], '');
+
+  // filterMode: sold_only と high_value_10k
+  const resSold = buildKobutsuLedgerCsv({
+    customers: seed.customers,
+    deals: seed.deals,
+    items: seed.items,
+    sales: seed.sales,
+    filterMode: 'sold_only',
+  });
+  assert.equal(resSold.rowCount, 8);
+
+  const resHighVal = buildKobutsuLedgerCsv({
+    customers: seed.customers,
+    deals: seed.deals,
+    items: seed.items,
+    sales: seed.sales,
+    filterMode: 'high_value_10k',
+  });
+  assert.ok(resHighVal.rowCount > 0 && resHighVal.rowCount < 16);
 
   // 古物対象外・廃品除外フィルタ
   const resKobutsuOnly = buildKobutsuLedgerCsv({
@@ -641,68 +699,84 @@ test('buildKobutsuLedgerCsv outputs 16 required columns with buy/sell match, tra
     sales: seed.sales,
     includeNonKobutsu: false,
   });
-  // item_seed_6, item_seed_15 と sale_seed_8 (雑品単体売上) の3件除外 → 13行
   assert.equal(resKobutsuOnly.rowCount, 13);
-
-  // 期間フィルタ（2026-11-20〜2026-11-25 のみなど狭めると該当行だけになる）
-  const resNarrow = buildKobutsuLedgerCsv({
-    customers: seed.customers,
-    deals: seed.deals,
-    items: seed.items,
-    sales: seed.sales,
-    fromDate: '2026-11-01',
-    toDate: '2026-11-30',
-  });
-  assert.ok(resNarrow.rowCount >= 10 && resNarrow.rowCount <= 16);
 });
 
-test('buildDealProfitTaxCsv outputs deal financials, pool sales row, and totals row', () => {
+test('buildDealProfitTaxCsv outputs 16 columns, pool summary row, bottom totals row, and filter modes', () => {
   const seed = createSeedDataset(new Date(2026, 10, 28));
   const res = buildDealProfitTaxCsv({
     customers: seed.customers,
     deals: seed.deals,
     sales: seed.sales,
-    periodMode: 'year',
-    monthKey: '2026-11',
-    year: '2026',
+    fromDate: '2026-01-01',
+    toDate: '2026-12-31',
   });
 
   assert.ok(res.csv.startsWith('\uFEFF'));
-  const lines = res.csv.slice(1).trimEnd().split('\r\n');
-  assert.equal(lines[0], DEAL_PROFIT_TAX_HEADERS.join(','));
+  assert.equal(DEAL_PROFIT_TAX_HEADERS.length, 16);
+  const rows = parseCsvRows(res.csv);
+  assert.deepEqual(rows[0], [...DEAL_PROFIT_TAX_HEADERS]);
   assert.equal(res.dealCount, 9);
   assert.equal(res.poolSalesCount, 1);
-  // header(1) + 9 deals + 1 pool row + 1 totals row = 12 lines
-  assert.equal(lines.length, 12);
-  assert.ok(lines[lines.length - 1].startsWith('合計,'));
+  // header(1) + 9 deals + 1 pool row + 1 totals row = 12 rows
+  assert.equal(rows.length, 12);
+  assert.equal(rows[10][3], '案件外・雑品プール合算行');
+  assert.equal(rows[11][0], '期間合計');
+  assert.ok(rows[11][15] !== '');
+
+  // 赤字案件フィルタ
+  const resDeficit = buildDealProfitTaxCsv({
+    customers: seed.customers,
+    deals: seed.deals,
+    sales: seed.sales,
+    filterMode: 'deficit_only',
+  });
+  assert.ok(resDeficit.dealCount >= 1 && resDeficit.dealCount < 9);
 });
 
-test('buildInventoryValuationCsv computes stocktake as-of date including retroactive unsold items', () => {
+test('buildInventoryValuationCsv outputs 12 columns and safely leaves blank missing listedDate/assignee', () => {
   const seed = createSeedDataset(new Date(2026, 10, 28));
   // 2026-11-28（当日）時点：15商品のうち売却済7点を除く8点が未売却在庫
-  const resToday = buildInventoryValuationCsv({
-    customers: seed.customers,
+  const resAll = buildInventoryValuationCsv({
     deals: seed.deals,
     items: seed.items,
-    sales: seed.sales,
-    asOfDate: '2026-11-28',
+    referenceDate: '2026-11-28',
   });
-  assert.ok(resToday.csv.startsWith('\uFEFF'));
-  const linesToday = resToday.csv.slice(1).trimEnd().split('\r\n');
-  assert.equal(linesToday[0], INVENTORY_VALUATION_HEADERS.join(','));
-  assert.equal(resToday.itemCount, 8);
-  // 未出品3日超(caution: item_seed_11) + 7日超(warning: item_seed_7,8) + 出品30日超(danger: item_seed_12,13) = 5件
-  assert.equal(resToday.alertCount, 5);
+  assert.ok(resAll.csv.startsWith('\uFEFF'));
+  assert.equal(INVENTORY_VALUATION_HEADERS.length, 12);
+  const rows = parseCsvRows(resAll.csv);
+  assert.deepEqual(rows[0], [...INVENTORY_VALUATION_HEADERS]);
+  assert.equal(resAll.itemCount, 8);
+  assert.equal(resAll.alertCount, 5);
 
-  // 2026-11-15（過去時点）：この時点以前に仕入れており、売却日が11-15より後の商品も含まれる
-  const resPast = buildInventoryValuationCsv({
-    customers: seed.customers,
+  // listedDate / assignee 未設定アイテムでエラーが出ず空欄出力されること
+  const customItems = [
+    {
+      ...seed.items[0],
+      id: 'i_blank_meta',
+      status: '出品中' as const,
+      listedDate: undefined,
+      assignee: undefined,
+    },
+  ];
+  const resBlank = buildInventoryValuationCsv({
+    deals: seed.deals,
+    items: customItems,
+    referenceDate: '2026-11-28',
+  });
+  const blankRows = parseCsvRows(resBlank.csv);
+  assert.equal(blankRows[1][7], ''); // 未出品滞留日数
+  assert.equal(blankRows[1][8], ''); // listedDate未入力なので販売滞留日数も空欄
+  assert.equal(blankRows[1][11], ''); // 担当者空欄
+
+  // filterMode: stagnant_only
+  const resStagnant = buildInventoryValuationCsv({
     deals: seed.deals,
     items: seed.items,
-    sales: seed.sales,
-    asOfDate: '2026-11-15',
+    filterMode: 'stagnant_only',
+    referenceDate: '2026-11-28',
   });
-  assert.ok(resPast.itemCount >= 4);
+  assert.equal(resStagnant.itemCount, 5);
 });
 
 test('calculateSasageProfitability determines net profit and bulk market cutoff accurately', () => {
@@ -928,4 +1002,33 @@ test('funnel ROI, attribute profit share, referral stats, and v5->v6 backward co
   assert.equal(v6Normalized.marketingCosts[0].monthKey, '2026-10');
   assert.equal(v6Normalized.customers[0].name, '旧v5顧客');
   assert.equal(v6Normalized.customers[0].followUpReason, undefined);
+  assert.equal(v6Normalized.settings?.companyProfile?.businessName, '');
+});
+
+test('formatCsvPeriodSlug and companyProfile persistence normalize reliably', () => {
+  assert.equal(formatCsvPeriodSlug('2026-11-01', '2026-11-30'), '202611');
+  assert.equal(formatCsvPeriodSlug('2026-01-01', '2026-12-31'), '2026');
+  assert.equal(formatCsvPeriodSlug('2026-11-05', '2026-11-15'), '20261105_20261115');
+  assert.equal(formatCsvPeriodSlug('', ''), 'all');
+
+  const seed = createSeedDataset(new Date(2026, 10, 29));
+  const withCompany = validateAndNormalizeDataset({
+    ...seed,
+    settings: {
+      ...seed.settings!,
+      companyProfile: {
+        businessName: '東京テスト買取店',
+        representativeName: '山田 太郎',
+        kobutsuLicenseNo: '東京都公安委員会 第301112223334号',
+        address: '東京都新宿区1-2-3',
+        phone: '03-1111-2222',
+        invoiceRegNo: 'T1234567890123',
+      },
+    },
+  });
+  assert.equal(withCompany.settings?.companyProfile?.businessName, '東京テスト買取店');
+  assert.equal(
+    withCompany.settings?.companyProfile?.kobutsuLicenseNo,
+    '東京都公安委員会 第301112223334号',
+  );
 });

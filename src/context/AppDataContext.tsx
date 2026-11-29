@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import { kaitoriRepository } from '../repositories';
 import {
   DEFAULT_APP_SETTINGS,
+  DEFAULT_COMPANY_PROFILE,
   DEFAULT_SHIPPING_RATES,
   type AppSettings,
   type Customer,
@@ -89,6 +90,7 @@ const EMPTY_DATASET: KaitoriDataset = {
     ...DEFAULT_APP_SETTINGS,
     assignees: [...DEFAULT_APP_SETTINGS.assignees],
     shippingRates: { ...DEFAULT_SHIPPING_RATES },
+    companyProfile: { ...DEFAULT_COMPANY_PROFILE },
   },
 };
 
@@ -403,6 +405,10 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
       shippingRates: {
         ...DEFAULT_SHIPPING_RATES,
         ...(raw?.shippingRates ?? {}),
+      },
+      companyProfile: {
+        ...DEFAULT_COMPANY_PROFILE,
+        ...(raw?.companyProfile ?? {}),
       },
       updatedAt: raw?.updatedAt ?? '',
     };

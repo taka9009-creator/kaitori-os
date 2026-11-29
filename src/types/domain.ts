@@ -305,10 +305,29 @@ export interface MarketingCost {
 
 export type FunnelPeriodFilter = 'this_month' | 'last_month' | 'last_3_months' | 'all' | string;
 
+export interface CompanyProfile {
+  businessName: string; // 屋号・法人名
+  representativeName: string; // 代表者・担当者名
+  kobutsuLicenseNo: string; // 古物商許可番号
+  address: string; // 所在地
+  phone: string; // 連絡先電話番号
+  invoiceRegNo: string; // 適格請求書登録番号等（任意）
+}
+
+export const DEFAULT_COMPANY_PROFILE: CompanyProfile = {
+  businessName: '',
+  representativeName: '',
+  kobutsuLicenseNo: '',
+  address: '',
+  phone: '',
+  invoiceRegNo: '',
+};
+
 export interface AppSettings {
   hourlyWage: number;
   assignees: string[];
   shippingRates: Record<ShippingSizeKey, number>;
+  companyProfile?: CompanyProfile;
   updatedAt: string;
 }
 
@@ -316,6 +335,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   hourlyWage: 1200,
   assignees: ['自分', 'パート佐藤', 'パート鈴木'],
   shippingRates: { ...DEFAULT_SHIPPING_RATES },
+  companyProfile: { ...DEFAULT_COMPANY_PROFILE },
   updatedAt: '',
 };
 

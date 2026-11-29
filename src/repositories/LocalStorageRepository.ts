@@ -18,6 +18,7 @@ import {
   TARGET_CHANNELS,
   UNIT_TYPES,
   type AppSettings,
+  type CompanyProfile,
   type Customer,
   type Deal,
   type FloorPriceItem,
@@ -339,6 +340,20 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
         .map((v) => v.trim())
     : [...DEFAULT_APP_SETTINGS.assignees];
 
+  const rawCompanyProfile =
+    rawSettings?.companyProfile && typeof rawSettings.companyProfile === 'object'
+      ? (rawSettings.companyProfile as Record<string, unknown>)
+      : {};
+
+  const companyProfile: CompanyProfile = {
+    businessName: asString(rawCompanyProfile.businessName),
+    representativeName: asString(rawCompanyProfile.representativeName),
+    kobutsuLicenseNo: asString(rawCompanyProfile.kobutsuLicenseNo),
+    address: asString(rawCompanyProfile.address),
+    phone: asString(rawCompanyProfile.phone),
+    invoiceRegNo: asString(rawCompanyProfile.invoiceRegNo),
+  };
+
   const settings: AppSettings = {
     hourlyWage:
       rawSettings?.hourlyWage !== undefined
@@ -346,6 +361,7 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
         : DEFAULT_APP_SETTINGS.hourlyWage,
     assignees: assignees.length > 0 ? assignees : [...DEFAULT_APP_SETTINGS.assignees],
     shippingRates,
+    companyProfile,
     updatedAt: asString(rawSettings?.updatedAt, nowIso),
   };
 

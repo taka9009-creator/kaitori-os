@@ -3,6 +3,7 @@ import {
   BellRing,
   BookOpen,
   Boxes,
+  Building2,
   CalendarClock,
   Coins,
   Download,
@@ -28,10 +29,12 @@ import {
   ACTUAL_CHANNELS,
   CUSTOMER_ATTRIBUTES,
   CUSTOMER_TYPES,
+  DEFAULT_COMPANY_PROFILE,
   DEFAULT_SHIPPING_RATES,
   DISCOUNT_CONTRACT_SHIPPING_RATES,
   SHIPPING_SIZE_KEYS,
   type ActualChannel,
+  type CompanyProfile,
   type Customer,
   type CustomerAttribute,
   type CustomerType,
@@ -52,6 +55,10 @@ import {
   buildKobutsuLedgerCsv,
   downloadCsvFile,
   downloadTextFile,
+  formatCsvPeriodSlug,
+  type DealProfitTaxFilterMode,
+  type InventoryValuationFilterMode,
+  type KobutsuLedgerFilterMode,
 } from '../utils/csvExport';
 import {
   currentMonthKey,
@@ -82,7 +89,18 @@ interface SalesAndMasterPageProps {
   onOpenDealDetail: (dealId: string) => void;
 }
 
-type SubTab = 'sales' | 'customers' | 'costs' | 'data';
+type SubTab = 'sales' | 'customers' | 'costs' | 'csv' | 'data';
+
+function getMonthDateRange(monthKey: string): { from: string; to: string } {
+  const [yStr, mStr] = monthKey.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const lastDay = new Date(y, m, 0);
+  return {
+    from: `${monthKey}-01`,
+    to: toISODate(lastDay),
+  };
+}
 
 export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps) {
   const {
@@ -106,7 +124,7 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
 
   const [subTab, setSubTab] = useState<SubTab>('sales');
 
-  // AI連携・送料・時給設定ステート
+  // AI連携・送料・時給・自社情報設定ステート
   const [geminiApiKeyDraft, setGeminiApiKeyDraft] = useState(() => getStoredGeminiApiKey());
   const [hasSavedApiKey, setHasSavedApiKey] = useState(() => Boolean(getStoredGeminiApiKey()));
   const [showApiKey, setShowApiKey] = useState(false);
@@ -115,11 +133,19 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
   const [shippingRatesDraft, setShippingRatesDraft] = useState<Record<ShippingSizeKey, number>>({
     ...settings.shippingRates,
   });
+  const [companyProfileDraft, setCompanyProfileDraft] = useState<CompanyProfile>(() => ({
+    ...DEFAULT_COMPANY_PROFILE,
+    ...(settings.companyProfile ?? {}),
+  }));
 
   useEffect(() => {
     setHourlyWageDraft(settings.hourlyWage);
     setAssigneesDraft(settings.assignees.join(', '));
     setShippingRatesDraft({ ...settings.shippingRates });
+    setCompanyProfileDraft({
+      ...DEFAULT_COMPANY_PROFILE,
+      ...(settings.companyProfile ?? {}),
+    });
   }, [settings]);
 
   // 売上履歴フィルタ
@@ -146,16 +172,21 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
   const [costModalOpen, setCostModalOpen] = useState(false);
   const [deletingCost, setDeletingCost] = useState<MarketingCost | null>(null);
 
-  // CSVエクスポート設定
-  const [ledgerFromDate, setLedgerFromDate] = useState<string>(() => `${currentMonthKey()}-01`);
-  const [ledgerToDate, setLedgerToDate] = useState<string>(() => todayISO());
+  // 法令・税務対応CSVエクスポート設定
+  const initialRange = getMonthDateRange(currentMonthKey());
+  const [ledgerFromDate, setLedgerFromDate] = useState<string>(initialRange.from);
+  const [ledgerToDate, setLedgerToDate] = useState<string>(initialRange.to);
+  const [ledgerFilterMode, setLedgerFilterMode] = useState<KobutsuLedgerFilterMode>('all');
   const [ledgerIncludeNonKobutsu, setLedgerIncludeNonKobutsu] = useState(true);
 
-  const [taxPeriodMode, setTaxPeriodMode] = useState<'month' | 'year' | 'all'>('month');
-  const [taxMonthKey, setTaxMonthKey] = useState<string>(() => currentMonthKey());
-  const [taxYear, setTaxYear] = useState<string>(() => String(new Date().getFullYear()));
+  const [taxFromDate, setTaxFromDate] = useState<string>(initialRange.from);
+  const [taxToDate, setTaxToDate] = useState<string>(initialRange.to);
+  const [taxFilterMode, setTaxFilterMode] = useState<DealProfitTaxFilterMode>('all');
 
-  const [stocktakeAsOfDate, setStocktakeAsOfDate] = useState<string>(() => todayISO());
+  const [stocktakeFromDate, setStocktakeFromDate] = useState<string>('');
+  const [stocktakeToDate, setStocktakeToDate] = useState<string>('');
+  const [stocktakeFilterMode, setStocktakeFilterMode] =
+    useState<InventoryValuationFilterMode>('all');
 
   // データ設定確認ダイアログ
   const [confirmSeedOpen, setConfirmSeedOpen] = useState(false);
@@ -274,25 +305,6 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
     [filteredMarketingCosts],
   );
 
-  const availableExportMonths = useMemo(() => {
-    const set = new Set<string>([currentMonthKey()]);
-    for (const d of deals) {
-      if (d.dealDate.length >= 7) set.add(d.dealDate.slice(0, 7));
-    }
-    for (const s of sales) {
-      if (s.soldDate.length >= 7) set.add(s.soldDate.slice(0, 7));
-    }
-    return Array.from(set).sort((a, b) => b.localeCompare(a));
-  }, [deals, sales]);
-
-  const availableExportYears = useMemo(() => {
-    const set = new Set<string>([String(new Date().getFullYear())]);
-    for (const m of availableExportMonths) {
-      set.add(m.slice(0, 4));
-    }
-    return Array.from(set).sort((a, b) => b.localeCompare(a));
-  }, [availableExportMonths]);
-
   const ledgerPreview = useMemo(
     () =>
       buildKobutsuLedgerCsv({
@@ -302,9 +314,19 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
         sales,
         fromDate: ledgerFromDate,
         toDate: ledgerToDate,
+        filterMode: ledgerFilterMode,
         includeNonKobutsu: ledgerIncludeNonKobutsu,
       }),
-    [customers, deals, items, ledgerFromDate, ledgerIncludeNonKobutsu, ledgerToDate, sales],
+    [
+      customers,
+      deals,
+      items,
+      ledgerFilterMode,
+      ledgerFromDate,
+      ledgerIncludeNonKobutsu,
+      ledgerToDate,
+      sales,
+    ],
   );
 
   const taxPreview = useMemo(
@@ -313,23 +335,23 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
         customers,
         deals,
         sales,
-        periodMode: taxPeriodMode,
-        monthKey: taxMonthKey,
-        year: taxYear,
+        fromDate: taxFromDate,
+        toDate: taxToDate,
+        filterMode: taxFilterMode,
       }),
-    [customers, deals, sales, taxMonthKey, taxPeriodMode, taxYear],
+    [customers, deals, sales, taxFilterMode, taxFromDate, taxToDate],
   );
 
   const stocktakePreview = useMemo(
     () =>
       buildInventoryValuationCsv({
-        customers,
         deals,
         items,
-        sales,
-        asOfDate: stocktakeAsOfDate || todayISO(),
+        fromDate: stocktakeFromDate,
+        toDate: stocktakeToDate,
+        filterMode: stocktakeFilterMode,
       }),
-    [customers, deals, items, sales, stocktakeAsOfDate],
+    [deals, items, stocktakeFilterMode, stocktakeFromDate, stocktakeToDate],
   );
 
   const ecGbpPreview = useMemo(() => buildEcGbpListingCsv({ items }), [items]);
@@ -353,6 +375,27 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
     notify('success', '保存済みのGemini APIキーを削除しました');
   };
 
+  const handleSaveCompanyProfile = async () => {
+    await saveSettings(
+      {
+        hourlyWage: Math.max(0, hourlyWageDraft),
+        assignees: settings.assignees,
+        shippingRates: { ...shippingRatesDraft },
+        companyProfile: {
+          businessName: companyProfileDraft.businessName.trim(),
+          representativeName: companyProfileDraft.representativeName.trim(),
+          kobutsuLicenseNo: companyProfileDraft.kobutsuLicenseNo.trim(),
+          address: companyProfileDraft.address.trim(),
+          phone: companyProfileDraft.phone.trim(),
+          invoiceRegNo: companyProfileDraft.invoiceRegNo.trim(),
+        },
+        updatedAt: new Date().toISOString(),
+      },
+      true,
+    );
+    notify('success', '自社情報設定を保存しました（印刷用買取明細に反映されます）');
+  };
+
   const handleSaveSettingsForm = async () => {
     const parsedAssignees = assigneesDraft
       .split(/[,、]/)
@@ -362,6 +405,7 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
       hourlyWage: Math.max(0, hourlyWageDraft),
       assignees: parsedAssignees.length > 0 ? parsedAssignees : ['自分'],
       shippingRates: { ...shippingRatesDraft },
+      companyProfile: { ...companyProfileDraft },
       updatedAt: new Date().toISOString(),
     });
   };
@@ -371,60 +415,63 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
       notify('error', '現在「出品中」ステータスの商品がありません');
       return;
     }
-    downloadCsvFile(`ec-gbp-listings_${todayISO()}.csv`, ecGbpPreview.csv);
+    downloadCsvFile(`ec_gbp_listings_${todayISO().replace(/-/g, '')}.csv`, ecGbpPreview.csv);
     notify(
       'success',
       `自社EC / GBP掲載用CSVを出力しました（${ecGbpPreview.rowCount}件）`,
     );
   };
 
-  const applyLedgerPreset = (preset: 'thisMonth' | 'lastMonth' | 'thisYear' | 'all') => {
+  const applyDatePreset = (
+    setFrom: (v: string) => void,
+    setTo: (v: string) => void,
+    preset: 'thisMonth' | 'lastMonth' | 'thisYear' | 'all',
+  ) => {
     const now = new Date();
     if (preset === 'all') {
-      setLedgerFromDate('');
-      setLedgerToDate('');
+      setFrom('');
+      setTo('');
       return;
     }
     if (preset === 'thisMonth') {
-      const m = currentMonthKey(now);
-      setLedgerFromDate(`${m}-01`);
-      setLedgerToDate(todayISO());
+      const range = getMonthDateRange(currentMonthKey(now));
+      setFrom(range.from);
+      setTo(range.to);
       return;
     }
     if (preset === 'lastMonth') {
-      const prevKey = shiftMonthKey(currentMonthKey(now), -1);
-      const [yStr, mStr] = prevKey.split('-');
-      const lastDay = new Date(Number(yStr), Number(mStr), 0);
-      setLedgerFromDate(`${prevKey}-01`);
-      setLedgerToDate(toISODate(lastDay));
+      const range = getMonthDateRange(shiftMonthKey(currentMonthKey(now), -1));
+      setFrom(range.from);
+      setTo(range.to);
       return;
     }
     const y = now.getFullYear();
-    setLedgerFromDate(`${y}-01-01`);
-    setLedgerToDate(`${y}-12-31`);
+    setFrom(`${y}-01-01`);
+    setTo(`${y}-12-31`);
   };
+
+  const ledgerFileName = `kobutsu_ledger_${formatCsvPeriodSlug(ledgerFromDate, ledgerToDate)}.csv`;
+  const taxFileName = `deal_profit_tax_${formatCsvPeriodSlug(taxFromDate, taxToDate)}.csv`;
+  const stocktakeFileName = `inventory_valuation_${formatCsvPeriodSlug(
+    stocktakeFromDate,
+    stocktakeToDate,
+  )}.csv`;
 
   const handleDownloadKobutsuCsv = () => {
     if (ledgerPreview.rowCount === 0) {
-      notify('error', '指定期間に出力対象の取引データがありません');
+      notify('error', '指定条件に出力対象の取引データがありません');
       return;
     }
-    const rangeTag =
-      ledgerFromDate || ledgerToDate
-        ? `${ledgerFromDate || 'start'}_${ledgerToDate || 'end'}`
-        : 'all';
-    downloadCsvFile(`kobutsu-ledger_${rangeTag}.csv`, ledgerPreview.csv);
+    downloadCsvFile(ledgerFileName, ledgerPreview.csv);
     notify('success', `古物台帳CSVを出力しました（${ledgerPreview.rowCount}行）`);
   };
 
   const handleDownloadTaxCsv = () => {
     if (taxPreview.dealCount === 0 && taxPreview.poolSalesCount === 0) {
-      notify('error', '指定期間に出力対象の案件・売上データがありません');
+      notify('error', '指定条件に出力対象の案件・売上データがありません');
       return;
     }
-    const periodTag =
-      taxPeriodMode === 'month' ? taxMonthKey : taxPeriodMode === 'year' ? taxYear : 'all';
-    downloadCsvFile(`deal-profit-tax_${periodTag}.csv`, taxPreview.csv);
+    downloadCsvFile(taxFileName, taxPreview.csv);
     notify(
       'success',
       `案件別収支・確定申告補助CSVを出力しました（案件 ${taxPreview.dealCount}件）`,
@@ -433,12 +480,11 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
 
   const handleDownloadStocktakeCsv = () => {
     if (stocktakePreview.itemCount === 0) {
-      notify('error', '指定時点での未売却在庫データがありません');
+      notify('error', '指定条件に一致する未売却在庫データがありません');
       return;
     }
-    const dateTag = stocktakeAsOfDate || todayISO();
-    downloadCsvFile(`inventory-stocktake_${dateTag}.csv`, stocktakePreview.csv);
-    notify('success', `滞留在庫棚卸CSVを出力しました（${stocktakePreview.itemCount}点）`);
+    downloadCsvFile(stocktakeFileName, stocktakePreview.csv);
+    notify('success', `滞留在庫・棚卸評価CSVを出力しました（${stocktakePreview.itemCount}点）`);
   };
 
   const handleDownloadJson = async () => {
@@ -481,7 +527,8 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
             { id: 'sales', label: `売上確定履歴（${sales.length}）` },
             { id: 'customers', label: `顧客・元請けマスタ（${customers.length}）` },
             { id: 'costs', label: `広告・集客コスト（${marketingCosts.length}）` },
-            { id: 'data', label: 'データ管理・設定' },
+            { id: 'csv', label: '法令・税務CSV出力' },
+            { id: 'data', label: 'データ管理・自社設定' },
           ] as const
         ).map((t) => (
           <button
@@ -1071,9 +1118,544 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
         </div>
       )}
 
-      {/* データ管理・設定タブ */}
+      {/* 法令・税務対応CSV出力タブ */}
+      {subTab === 'csv' && (
+        <div className="space-y-5">
+          <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-5">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <FileSpreadsheet className="h-5 w-5 text-[#1E3A8A]" />
+                  <h2 className="text-base font-bold text-slate-900 sm:text-lg">
+                    法令・税務調査・確定申告・棚卸対応 CSVエクスポート
+                  </h2>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Windows版Excelで文字化けしない UTF-8（BOM付き / RFC4180エスケープ対応）形式で出力します。対象期間と絞り込み条件を指定し、対象件数を確認してダウンロードできます。
+                </p>
+              </div>
+              <span className="inline-flex w-fit items-center rounded-md border border-[#1E3A8A]/25 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-[#1E3A8A]">
+                UTF-8 BOM付 / Excel完全対応
+              </span>
+            </div>
+
+            <div className="grid gap-4 lg:grid-cols-3">
+              {/* 1. 古物台帳・税務調査対応CSV */}
+              <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
+                <div className="space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#1E3A8A] text-white">
+                      <BookOpen className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        1. 古物台帳・税務調査対応CSV
+                      </h3>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
+                        いつ・誰から買い、いつ・どこへ・いくらで売ったかを23列で横並び追跡（分割売却行分割・未売却空欄出力）
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: 'thisMonth', label: '今月' },
+                        { id: 'lastMonth', label: '先月' },
+                        { id: 'thisYear', label: '今年' },
+                        { id: 'all', label: '全期間' },
+                      ] as const
+                    ).map((p) => (
+                      <button
+                        key={`ledger_${p.id}`}
+                        type="button"
+                        onClick={() => applyDatePreset(setLedgerFromDate, setLedgerToDate, p.id)}
+                        className="min-h-[30px] rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                        開始日
+                      </label>
+                      <input
+                        type="date"
+                        value={ledgerFromDate}
+                        onChange={(e) => setLedgerFromDate(e.target.value)}
+                        aria-label="古物台帳開始日"
+                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs focus:border-[#1E3A8A] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                        終了日
+                      </label>
+                      <input
+                        type="date"
+                        value={ledgerToDate}
+                        onChange={(e) => setLedgerToDate(e.target.value)}
+                        aria-label="古物台帳終了日"
+                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs focus:border-[#1E3A8A] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                      絞り込み条件
+                    </label>
+                    <select
+                      value={ledgerFilterMode}
+                      onChange={(e) => setLedgerFilterMode(e.target.value as KobutsuLedgerFilterMode)}
+                      aria-label="古物台帳絞り込み条件"
+                      className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800"
+                    >
+                      <option value="all">全件</option>
+                      <option value="sold_only">売却済のみ</option>
+                      <option value="unsold_only">未売却のみ</option>
+                      <option value="high_value_10k">高額品（1万円以上のみ）</option>
+                    </select>
+                  </div>
+
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={ledgerIncludeNonKobutsu}
+                      onChange={(e) => setLedgerIncludeNonKobutsu(e.target.checked)}
+                      className="h-4 w-4 accent-[#1E3A8A]"
+                    />
+                    <span>古物対象外・廃品（雑品プール）も含める</span>
+                  </label>
+                </div>
+
+                <div className="space-y-2 border-t border-slate-200 pt-3">
+                  <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs space-y-0.5">
+                    <div className="flex items-center justify-between text-slate-600">
+                      <span>出力対象件数</span>
+                      <strong className="text-sm text-[#1E3A8A] tabular-nums">
+                        {ledgerPreview.rowCount}行
+                      </strong>
+                    </div>
+                    <div className="truncate text-[10px] text-slate-400">
+                      ファイル名：{ledgerFileName}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDownloadKobutsuCsv}
+                    disabled={ledgerPreview.rowCount === 0}
+                    className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] disabled:cursor-not-allowed disabled:opacity-45 sm:text-sm"
+                  >
+                    <Download className="h-4 w-4" />
+                    古物台帳CSVを出力
+                  </button>
+                </div>
+              </div>
+
+              {/* 2. 案件別収支・確定申告補助CSV */}
+              <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
+                <div className="space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#1E3A8A] text-white">
+                      <FileSpreadsheet className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        2. 案件別収支・確定申告補助CSV
+                      </h3>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
+                        親案件単位の収支・粗利率(%)・雑品プール合算行・期間合計行を16列で出力
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: 'thisMonth', label: '今月' },
+                        { id: 'lastMonth', label: '先月' },
+                        { id: 'thisYear', label: '今年' },
+                        { id: 'all', label: '全期間' },
+                      ] as const
+                    ).map((p) => (
+                      <button
+                        key={`tax_${p.id}`}
+                        type="button"
+                        onClick={() => applyDatePreset(setTaxFromDate, setTaxToDate, p.id)}
+                        className="min-h-[30px] rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                        開始日
+                      </label>
+                      <input
+                        type="date"
+                        value={taxFromDate}
+                        onChange={(e) => setTaxFromDate(e.target.value)}
+                        aria-label="収支CSV開始日"
+                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs focus:border-[#1E3A8A] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                        終了日
+                      </label>
+                      <input
+                        type="date"
+                        value={taxToDate}
+                        onChange={(e) => setTaxToDate(e.target.value)}
+                        aria-label="収支CSV終了日"
+                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs focus:border-[#1E3A8A] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                      絞り込み条件
+                    </label>
+                    <select
+                      value={taxFilterMode}
+                      onChange={(e) => setTaxFilterMode(e.target.value as DealProfitTaxFilterMode)}
+                      aria-label="収支CSV絞り込み条件"
+                      className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800"
+                    >
+                      <option value="all">全件</option>
+                      <option value="contract_only">成約案件のみ</option>
+                      <option value="high_value_10k">高額案件（1万円以上のみ）</option>
+                      <option value="deficit_only">赤字案件のみ</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-2 border-t border-slate-200 pt-3">
+                  <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs space-y-0.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-slate-600">
+                      <span>
+                        出力対象：
+                        <strong className="text-sm text-[#1E3A8A] tabular-nums">
+                          {taxPreview.dealCount}件
+                        </strong>
+                        {taxPreview.poolSalesCount > 0 && ` (+雑品${taxPreview.poolSalesCount})`}
+                      </span>
+                      <span
+                        className={`font-bold tabular-nums ${
+                          taxPreview.totalGrossProfit < 0 ? 'text-red-600' : 'text-[#1E3A8A]'
+                        }`}
+                      >
+                        粗利 {formatSignedYen(taxPreview.totalGrossProfit)}
+                      </span>
+                    </div>
+                    <div className="truncate text-[10px] text-slate-400">
+                      ファイル名：{taxFileName}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDownloadTaxCsv}
+                    disabled={taxPreview.dealCount === 0 && taxPreview.poolSalesCount === 0}
+                    className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] disabled:cursor-not-allowed disabled:opacity-45 sm:text-sm"
+                  >
+                    <Download className="h-4 w-4" />
+                    収支・申告補助CSVを出力
+                  </button>
+                </div>
+              </div>
+
+              {/* 3. 滞留在庫・棚卸評価CSV */}
+              <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
+                <div className="space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#1E3A8A] text-white">
+                      <Boxes className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        3. 滞留在庫・棚卸評価CSV
+                      </h3>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
+                        未売却・未廃棄在庫の未出品/販売滞留日数・個別仕入配賦額・指示メモ・担当者を12列で出力
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: 'thisMonth', label: '今月' },
+                        { id: 'lastMonth', label: '先月' },
+                        { id: 'thisYear', label: '今年' },
+                        { id: 'all', label: '全期間' },
+                      ] as const
+                    ).map((p) => (
+                      <button
+                        key={`stock_${p.id}`}
+                        type="button"
+                        onClick={() =>
+                          applyDatePreset(setStocktakeFromDate, setStocktakeToDate, p.id)
+                        }
+                        className="min-h-[30px] rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                        仕入開始日
+                      </label>
+                      <input
+                        type="date"
+                        value={stocktakeFromDate}
+                        onChange={(e) => setStocktakeFromDate(e.target.value)}
+                        aria-label="棚卸在庫仕入開始日"
+                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs focus:border-[#1E3A8A] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                        仕入終了日
+                      </label>
+                      <input
+                        type="date"
+                        value={stocktakeToDate}
+                        onChange={(e) => setStocktakeToDate(e.target.value)}
+                        aria-label="棚卸在庫仕入終了日"
+                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs focus:border-[#1E3A8A] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                      絞り込み条件
+                    </label>
+                    <select
+                      value={stocktakeFilterMode}
+                      onChange={(e) =>
+                        setStocktakeFilterMode(e.target.value as InventoryValuationFilterMode)
+                      }
+                      aria-label="棚卸在庫絞り込み条件"
+                      className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800"
+                    >
+                      <option value="all">全件（未売却在庫すべて）</option>
+                      <option value="stagnant_only">滞留アラート対象のみ</option>
+                      <option value="unlisted_only">未出品（未仕分け/準備中）のみ</option>
+                      <option value="high_value_10k">高額品（1万円以上のみ）</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-2 border-t border-slate-200 pt-3">
+                  <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs space-y-0.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-slate-600">
+                      <span>
+                        未売却：
+                        <strong className="text-sm text-[#1E3A8A] tabular-nums">
+                          {stocktakePreview.itemCount}点
+                        </strong>
+                        {stocktakePreview.alertCount > 0 && (
+                          <span className="ml-1 font-semibold text-amber-700">
+                            （滞留 {stocktakePreview.alertCount}点）
+                          </span>
+                        )}
+                      </span>
+                      <span className="font-semibold text-slate-800 tabular-nums">
+                        配賦計 {formatYen(stocktakePreview.totalAllocatedBuyPrice)}
+                      </span>
+                    </div>
+                    <div className="truncate text-[10px] text-slate-400">
+                      ファイル名：{stocktakeFileName}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDownloadStocktakeCsv}
+                    disabled={stocktakePreview.itemCount === 0}
+                    className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] disabled:cursor-not-allowed disabled:opacity-45 sm:text-sm"
+                  >
+                    <Download className="h-4 w-4" />
+                    滞留在庫・棚卸CSVを出力
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* 4. 自社EC / Googleビジネスプロフィール掲載用CSV */}
+          <section className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-[#1E3A8A]">
+                <Sparkles className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  4. 自社EC / Googleビジネスプロフィール掲載用CSV（出品中：{ecGbpPreview.rowCount}件）
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  AIささげスタジオで作成した商品名・説明文・想定価格・状態コメントをUTF-8 BOM付CSVで一括出力します。
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleDownloadEcGbpCsv}
+              disabled={ecGbpPreview.rowCount === 0}
+              className="inline-flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#1E3A8A] bg-white px-4 py-2 text-xs font-semibold text-[#1E3A8A] hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-45 sm:text-sm"
+            >
+              <Download className="h-4 w-4" />
+              自社EC / GBP用CSVを出力
+            </button>
+          </section>
+        </div>
+      )}
+
+      {/* データ管理・自社設定タブ */}
       {subTab === 'data' && (
         <div className="space-y-5">
+          {/* 自社情報設定（印刷用・買取明細プレビュー連携） */}
+          <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Building2 className="h-4 w-4 text-[#1E3A8A]" />
+                  <h2 className="text-base font-bold text-slate-900">
+                    自社情報設定（印刷用・買取明細／特商法書面印字用）
+                  </h2>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  案件詳細の「買取明細を印刷 / PDF保存」で自動印字される屋号・古物商許可番号・連絡先を登録します（未入力項目はプレースホルダ表示）。
+                </p>
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  屋号・法人名
+                </label>
+                <input
+                  type="text"
+                  value={companyProfileDraft.businessName}
+                  onChange={(e) =>
+                    setCompanyProfileDraft((prev) => ({ ...prev, businessName: e.target.value }))
+                  }
+                  placeholder="例：東京リユース買取本舗 / 株式会社〇〇"
+                  aria-label="自社屋号・法人名"
+                  className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs sm:text-sm focus:border-[#1E3A8A] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  古物商許可番号
+                </label>
+                <input
+                  type="text"
+                  value={companyProfileDraft.kobutsuLicenseNo}
+                  onChange={(e) =>
+                    setCompanyProfileDraft((prev) => ({
+                      ...prev,
+                      kobutsuLicenseNo: e.target.value,
+                    }))
+                  }
+                  placeholder="例：東京都公安委員会 第301234567890号"
+                  aria-label="古物商許可番号"
+                  className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs sm:text-sm focus:border-[#1E3A8A] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  代表者・担当者名
+                </label>
+                <input
+                  type="text"
+                  value={companyProfileDraft.representativeName}
+                  onChange={(e) =>
+                    setCompanyProfileDraft((prev) => ({
+                      ...prev,
+                      representativeName: e.target.value,
+                    }))
+                  }
+                  placeholder="例：山田 太郎"
+                  aria-label="代表者・担当者名"
+                  className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs sm:text-sm focus:border-[#1E3A8A] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  連絡先電話番号
+                </label>
+                <input
+                  type="text"
+                  value={companyProfileDraft.phone}
+                  onChange={(e) =>
+                    setCompanyProfileDraft((prev) => ({ ...prev, phone: e.target.value }))
+                  }
+                  placeholder="例：03-1234-5678"
+                  aria-label="自社電話番号"
+                  className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs sm:text-sm focus:border-[#1E3A8A] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  所在地（店舗・事務所住所）
+                </label>
+                <input
+                  type="text"
+                  value={companyProfileDraft.address}
+                  onChange={(e) =>
+                    setCompanyProfileDraft((prev) => ({ ...prev, address: e.target.value }))
+                  }
+                  placeholder="例：東京都世田谷区〇〇 1-2-3"
+                  aria-label="自社所在地"
+                  className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs sm:text-sm focus:border-[#1E3A8A] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  適格請求書登録番号・備考（任意）
+                </label>
+                <input
+                  type="text"
+                  value={companyProfileDraft.invoiceRegNo}
+                  onChange={(e) =>
+                    setCompanyProfileDraft((prev) => ({ ...prev, invoiceRegNo: e.target.value }))
+                  }
+                  placeholder="例：T1234567890123"
+                  aria-label="適格請求書登録番号"
+                  className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs sm:text-sm focus:border-[#1E3A8A] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end border-t border-slate-200 pt-3">
+              <button
+                type="button"
+                onClick={() => void handleSaveCompanyProfile()}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[#1E3A8A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] sm:text-sm"
+              >
+                <Save className="h-4 w-4" />
+                自社情報を保存
+              </button>
+            </div>
+          </section>
           {/* AI連携・契約運賃・時給設定 */}
           <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-5">
             <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
@@ -1230,337 +1812,27 @@ export function SalesAndMasterPage({ onOpenDealDetail }: SalesAndMasterPageProps
             </div>
           </section>
 
-          {/* 実務・法令対応CSVエクスポート */}
-          <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
-            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+          {/* CSV出力ショートカット */}
+          <section className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-2.5">
+              <FileSpreadsheet className="h-5 w-5 text-[#1E3A8A]" />
               <div>
-                <div className="flex items-center gap-2">
-                  <FileSpreadsheet className="h-4 w-4 text-[#1E3A8A]" />
-                  <h2 className="text-base font-bold text-slate-900">
-                    実務・法令対応 / EC掲載用 CSVエクスポート
-                  </h2>
-                </div>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Excelで文字化けしない UTF-8（BOM付き）形式で出力します
+                <h2 className="text-sm font-bold text-slate-900 sm:text-base">
+                  実務・法令対応 CSVエクスポート（古物台帳 / 確定申告補助 / 棚卸評価 / EC）
+                </h2>
+                <p className="text-xs text-slate-500">
+                  専用タブ「法令・税務CSV出力」で期間・絞り込み条件を指定してダウンロードできます。
                 </p>
               </div>
-              <span className="inline-flex w-fit items-center rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-600">
-                UTF-8 BOM付 / Excel対応
-              </span>
             </div>
-
-            <div className="grid gap-4 md:grid-cols-2 2xl:grid-cols-4">
-              {/* 1. 古物台帳用CSV */}
-              <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
-                <div className="space-y-3">
-                  <div className="flex items-start gap-2.5">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#1E3A8A] text-white">
-                      <BookOpen className="h-4 w-4" />
-                    </div>
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-900">1. 古物台帳用CSV</h3>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
-                        買受と売却（売却先・金額・匿名取引ID）を横並び突合で出力
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap gap-1.5">
-                    {(
-                      [
-                        { id: 'thisMonth', label: '今月' },
-                        { id: 'lastMonth', label: '先月' },
-                        { id: 'thisYear', label: '今年' },
-                        { id: 'all', label: '全期間' },
-                      ] as const
-                    ).map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => applyLedgerPreset(p.id)}
-                        className="min-h-[30px] rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
-                      >
-                        {p.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] font-semibold text-slate-600">
-                        開始日
-                      </label>
-                      <input
-                        type="date"
-                        value={ledgerFromDate}
-                        onChange={(e) => setLedgerFromDate(e.target.value)}
-                        aria-label="古物台帳開始日"
-                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs focus:border-[#1E3A8A] focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-semibold text-slate-600">
-                        終了日
-                      </label>
-                      <input
-                        type="date"
-                        value={ledgerToDate}
-                        onChange={(e) => setLedgerToDate(e.target.value)}
-                        aria-label="古物台帳終了日"
-                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs focus:border-[#1E3A8A] focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={ledgerIncludeNonKobutsu}
-                      onChange={(e) => setLedgerIncludeNonKobutsu(e.target.checked)}
-                      className="h-4 w-4 accent-[#1E3A8A]"
-                    />
-                    <span>古物対象外・廃品（雑品プール）も含める</span>
-                  </label>
-                </div>
-
-                <div className="space-y-2 border-t border-slate-200 pt-3">
-                  <div className="flex items-center justify-between text-xs text-slate-600">
-                    <span>出力対象行数</span>
-                    <strong className="text-slate-900 tabular-nums">{ledgerPreview.rowCount}行</strong>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleDownloadKobutsuCsv}
-                    disabled={ledgerPreview.rowCount === 0}
-                    className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] disabled:cursor-not-allowed disabled:opacity-45 sm:text-sm"
-                  >
-                    <Download className="h-4 w-4" />
-                    古物台帳CSVをダウンロード
-                  </button>
-                </div>
-              </div>
-
-              {/* 2. 案件別収支・確定申告補助CSV */}
-              <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
-                <div className="space-y-3">
-                  <div className="flex items-start gap-2.5">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#1E3A8A] text-white">
-                      <FileSpreadsheet className="h-4 w-4" />
-                    </div>
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-900">
-                        2. 案件別収支・確定申告補助CSV
-                      </h3>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
-                        案件別の買取・売上・手数料・送料・諸経費・紹介料・粗利を一覧出力
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-3 rounded-lg border border-slate-300 bg-white p-0.5 text-xs">
-                    {(
-                      [
-                        { id: 'month', label: '月別' },
-                        { id: 'year', label: '年別' },
-                        { id: 'all', label: '全期間' },
-                      ] as const
-                    ).map((mode) => (
-                      <button
-                        key={mode.id}
-                        type="button"
-                        onClick={() => setTaxPeriodMode(mode.id)}
-                        className={`min-h-[34px] rounded-md font-semibold transition-colors ${
-                          taxPeriodMode === mode.id
-                            ? 'bg-[#1E3A8A] text-white'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {mode.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  {taxPeriodMode === 'month' && (
-                    <div>
-                      <label className="mb-1 block text-[11px] font-semibold text-slate-600">
-                        対象年月
-                      </label>
-                      <select
-                        value={taxMonthKey}
-                        onChange={(e) => setTaxMonthKey(e.target.value)}
-                        aria-label="確定申告補助CSV対象月"
-                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800"
-                      >
-                        {availableExportMonths.map((m) => (
-                          <option key={m} value={m}>
-                            {formatMonthLabel(m)}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-
-                  {taxPeriodMode === 'year' && (
-                    <div>
-                      <label className="mb-1 block text-[11px] font-semibold text-slate-600">
-                        対象年
-                      </label>
-                      <select
-                        value={taxYear}
-                        onChange={(e) => setTaxYear(e.target.value)}
-                        aria-label="確定申告補助CSV対象年"
-                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800"
-                      >
-                        {availableExportYears.map((y) => (
-                          <option key={y} value={y}>
-                            {y}年
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-
-                  {taxPeriodMode === 'all' && (
-                    <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
-                      登録されている全期間の案件・雑品売上を集計します
-                    </div>
-                  )}
-                </div>
-
-                <div className="space-y-2 border-t border-slate-200 pt-3">
-                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-slate-600">
-                    <span>
-                      案件 <strong className="text-slate-900 tabular-nums">{taxPreview.dealCount}件</strong>
-                      {taxPreview.poolSalesCount > 0 && ` (+雑品${taxPreview.poolSalesCount})`}
-                    </span>
-                    <span
-                      className={`font-bold tabular-nums ${
-                        taxPreview.totalGrossProfit < 0 ? 'text-red-600' : 'text-[#1E3A8A]'
-                      }`}
-                    >
-                      粗利 {formatSignedYen(taxPreview.totalGrossProfit)}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleDownloadTaxCsv}
-                    disabled={taxPreview.dealCount === 0 && taxPreview.poolSalesCount === 0}
-                    className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] disabled:cursor-not-allowed disabled:opacity-45 sm:text-sm"
-                  >
-                    <Download className="h-4 w-4" />
-                    収支・申告補助CSVをダウンロード
-                  </button>
-                </div>
-              </div>
-
-              {/* 3. 滞留在庫棚卸CSV */}
-              <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
-                <div className="space-y-3">
-                  <div className="flex items-start gap-2.5">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#1E3A8A] text-white">
-                      <Boxes className="h-4 w-4" />
-                    </div>
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-900">3. 滞留在庫棚卸CSV</h3>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
-                        指定時点の未売却在庫（保管場所・予定出口・経過日数・配賦額・指示メモ）
-                      </p>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-[11px] font-semibold text-slate-600">
-                      棚卸基準日
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="date"
-                        value={stocktakeAsOfDate}
-                        onChange={(e) => setStocktakeAsOfDate(e.target.value)}
-                        aria-label="棚卸基準日"
-                        className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs focus:border-[#1E3A8A] focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setStocktakeAsOfDate(todayISO())}
-                        className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                      >
-                        今日
-                      </button>
-                    </div>
-                  </div>
-
-                  <p className="text-[11px] leading-relaxed text-slate-500">
-                    ※基準日以降に売却された商品も、基準日時点の未売却在庫として遡及抽出します。
-                  </p>
-                </div>
-
-                <div className="space-y-2 border-t border-slate-200 pt-3">
-                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-slate-600">
-                    <span>
-                      未売却 <strong className="text-slate-900 tabular-nums">{stocktakePreview.itemCount}点</strong>
-                      {stocktakePreview.alertCount > 0 && (
-                        <span className="ml-1 text-amber-700 font-semibold">
-                          （滞留 {stocktakePreview.alertCount}点）
-                        </span>
-                      )}
-                    </span>
-                    <span className="font-semibold text-slate-800 tabular-nums">
-                      配賦計 {formatYen(stocktakePreview.totalAllocatedBuyPrice)}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleDownloadStocktakeCsv}
-                    disabled={stocktakePreview.itemCount === 0}
-                    className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] disabled:cursor-not-allowed disabled:opacity-45 sm:text-sm"
-                  >
-                    <Download className="h-4 w-4" />
-                    滞留在庫棚卸CSVをダウンロード
-                  </button>
-                </div>
-              </div>
-
-              {/* 4. 自社EC / Googleビジネスプロフィール掲載用CSV */}
-              <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
-                <div className="space-y-3">
-                  <div className="flex items-start gap-2.5">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#1E3A8A] text-white">
-                      <Sparkles className="h-4 w-4" />
-                    </div>
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-900">
-                        4. 自社EC / GBP掲載用CSV
-                      </h3>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
-                        出品中商品のタイトル・説明文・価格・カテゴリ・状態・在庫ステータスを出力
-                      </p>
-                    </div>
-                  </div>
-                  <p className="text-[11px] leading-relaxed text-slate-500">
-                    AIささげスタジオで生成した商品名・説明文・想定価格がそのまま反映されます。
-                  </p>
-                </div>
-
-                <div className="space-y-2 border-t border-slate-200 pt-3">
-                  <div className="flex items-center justify-between text-xs text-slate-600">
-                    <span>出力対象（出品中）</span>
-                    <strong className="text-slate-900 tabular-nums">
-                      {ecGbpPreview.rowCount}件
-                    </strong>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleDownloadEcGbpCsv}
-                    disabled={ecGbpPreview.rowCount === 0}
-                    className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] disabled:cursor-not-allowed disabled:opacity-45 sm:text-sm"
-                  >
-                    <Download className="h-4 w-4" />
-                    自社EC / GBP用CSVをダウンロード
-                  </button>
-                </div>
-              </div>
-            </div>
+            <button
+              type="button"
+              onClick={() => setSubTab('csv')}
+              className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-lg bg-[#1E3A8A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] sm:text-sm"
+            >
+              <FileSpreadsheet className="h-4 w-4" />
+              法令・税務CSV出力へ移動
+            </button>
           </section>
 
           <div className="grid gap-5 lg:grid-cols-2">

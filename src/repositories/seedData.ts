@@ -1,5 +1,6 @@
 import {
   DEFAULT_APP_SETTINGS,
+  DEFAULT_COMPANY_PROFILE,
   DEFAULT_SHIPPING_RATES,
   type AppSettings,
   type Customer,
@@ -17,6 +18,7 @@ export function createSeedSettings(now: Date = new Date()): AppSettings {
     ...DEFAULT_APP_SETTINGS,
     assignees: [...DEFAULT_APP_SETTINGS.assignees],
     shippingRates: { ...DEFAULT_SHIPPING_RATES },
+    companyProfile: { ...DEFAULT_COMPANY_PROFILE },
     updatedAt: now.toISOString(),
   };
 }
