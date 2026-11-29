@@ -7,6 +7,7 @@ interface CurrencyInputProps {
   onChange: (value: number) => void;
   onChangeNullable?: (value: number | null) => void;
   allowEmpty?: boolean;
+  inputMode?: 'numeric' | 'decimal';
   placeholder?: string;
   className?: string;
   inputClassName?: string;
@@ -24,6 +25,7 @@ export function CurrencyInput({
   onChange,
   onChangeNullable,
   allowEmpty = false,
+  inputMode = 'numeric',
   placeholder = '0',
   className = '',
   inputClassName = '',
@@ -77,7 +79,7 @@ export function CurrencyInput({
       <input
         id={id}
         type="text"
-        inputMode="decimal"
+        inputMode={inputMode}
         value={text}
         onChange={handleChange}
         onFocus={handleFocus}

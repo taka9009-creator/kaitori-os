@@ -26,6 +26,7 @@ interface AppDataContextValue {
   items: Item[];
   sales: Sale[];
   floorPrices: FloorPriceItem[];
+  priceMasters: FloorPriceItem[];
   marketingCosts: MarketingCost[];
   settings: AppSettings;
   isLoading: boolean;
@@ -52,6 +53,14 @@ interface AppDataContextValue {
 
   saveFloorPrice: (item: FloorPriceItem, silent?: boolean) => Promise<FloorPriceItem>;
   deleteFloorPrice: (id: string) => Promise<void>;
+
+  savePriceMaster: (item: FloorPriceItem, silent?: boolean) => Promise<FloorPriceItem>;
+  savePriceMastersBulk: (
+    items: FloorPriceItem[],
+    mode?: 'merge' | 'replace',
+    silent?: boolean,
+  ) => Promise<FloorPriceItem[]>;
+  deletePriceMaster: (id: string) => Promise<void>;
 
   saveMarketingCost: (cost: MarketingCost, silent?: boolean) => Promise<MarketingCost>;
   saveMarketingCostsBulk: (costs: MarketingCost[], silent?: boolean) => Promise<MarketingCost[]>;
@@ -287,9 +296,9 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     [dataset.sales, itemMap, notify, reload],
   );
 
-  const saveFloorPrice = useCallback(
+  const savePriceMaster = useCallback(
     async (item: FloorPriceItem, silent = false) => {
-      const saved = await kaitoriRepository.saveFloorPrice(item);
+      const saved = await kaitoriRepository.savePriceMaster(item);
       await reload();
       if (!silent) notify('success', `最低保証単価「${item.name}」を保存しました`);
       return saved;
@@ -297,14 +306,27 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     [notify, reload],
   );
 
-  const deleteFloorPrice = useCallback(
+  const savePriceMastersBulk = useCallback(
+    async (itemsToSave: FloorPriceItem[], mode: 'merge' | 'replace' = 'merge', silent = false) => {
+      const saved = await kaitoriRepository.savePriceMastersBulk(itemsToSave, mode);
+      await reload();
+      if (!silent) notify('success', `${itemsToSave.length}件の価格マスタを取り込みました`);
+      return saved;
+    },
+    [notify, reload],
+  );
+
+  const deletePriceMaster = useCallback(
     async (id: string) => {
-      await kaitoriRepository.deleteFloorPrice(id);
+      await kaitoriRepository.deletePriceMaster(id);
       await reload();
       notify('success', '最低保証単価を削除しました');
     },
     [notify, reload],
   );
+
+  const saveFloorPrice = savePriceMaster;
+  const deleteFloorPrice = deletePriceMaster;
 
   const saveMarketingCost = useCallback(
     async (cost: MarketingCost, silent = false) => {
@@ -391,7 +413,8 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     deals: dataset.deals,
     items: dataset.items,
     sales: dataset.sales,
-    floorPrices: dataset.floorPrices,
+    floorPrices: dataset.priceMasters ?? dataset.floorPrices,
+    priceMasters: dataset.priceMasters ?? dataset.floorPrices,
     marketingCosts: dataset.marketingCosts,
     settings: resolvedSettings,
     isLoading,
@@ -412,6 +435,9 @@ export function AppDataProvider({ children }: { children: React.ReactNode }) {
     deleteSale,
     saveFloorPrice,
     deleteFloorPrice,
+    savePriceMaster,
+    savePriceMastersBulk,
+    deletePriceMaster,
     saveMarketingCost,
     saveMarketingCostsBulk,
     deleteMarketingCost,

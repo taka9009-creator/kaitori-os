@@ -9,11 +9,10 @@ import {
   DEAL_TYPES,
   DEFAULT_APP_SETTINGS,
   DEFAULT_SHIPPING_RATES,
-  FLOOR_PRICE_CATEGORIES,
-  FLOOR_PRICE_UNIT_TYPES,
   ITEM_STATUSES,
   KOBUTSU_CATEGORIES,
   OWNERSHIP_TYPES,
+  PRICE_MASTER_UNIT_TYPES,
   SHIPPING_SIZE_KEYS,
   TARGET_CHANNELS,
   UNIT_TYPES,
@@ -25,13 +24,14 @@ import {
   type ItemAiDraft,
   type KaitoriDataset,
   type MarketingCost,
+  type PriceMasterItem,
   type Sale,
 } from '../types/domain';
 import { daysAgoISO, daysFromNowISO, toISODate } from '../utils/format';
 import {
   createSeedDataset,
-  createSeedFloorPrices,
   createSeedMarketingCosts,
+  createSeedPriceMasters,
   createSeedSettings,
 } from './seedData';
 import type { IKaitoriRepository } from './types';
@@ -39,15 +39,32 @@ import type { IKaitoriRepository } from './types';
 const DATA_STORAGE_KEY = 'kaitori_os_v1_data';
 const INITIALIZED_STORAGE_KEY = 'kaitori_os_v1_initialized';
 
+const LEGACY_PRICE_CATEGORY_MAP: Record<string, string> = {
+  'エアコン・空調': 'エアコン・冷蔵庫',
+  '大型・生活家電': 'エアコン・冷蔵庫',
+  'PC・デジタル': 'TV・PC・スマホ',
+  'ミシン・趣味': '家電・ミシン・楽器',
+  '非鉄金属・銅線': '金属スクラップ',
+  '鉄・雑品スクラップ': '基板・雑品',
+  'その他': '貴金属・その他',
+};
+
+function normalizePriceCategory(raw: unknown): string {
+  const str = typeof raw === 'string' ? raw.trim() : '';
+  if (!str) return '貴金属・その他';
+  return LEGACY_PRICE_CATEGORY_MAP[str] ?? str;
+}
+
 function emptyDataset(): KaitoriDataset {
   return {
-    version: 4,
+    version: 5,
     exportedAt: new Date().toISOString(),
     customers: [],
     deals: [],
     items: [],
     sales: [],
     floorPrices: [],
+    priceMasters: [],
     marketingCosts: [],
     settings: createSeedSettings(),
   };
@@ -230,21 +247,27 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
     };
   });
 
-  const floorPrices: FloorPriceItem[] = Array.isArray(obj.floorPrices)
-    ? obj.floorPrices.map((entry) => {
-        const fp = (entry ?? {}) as Record<string, unknown>;
-        return {
-          id: asNonEmptyString(fp.id, 'floorPrice.id'),
-          name: asNonEmptyString(fp.name, 'floorPrice.name'),
-          category: pickOne(fp.category, FLOOR_PRICE_CATEGORIES, 'その他'),
-          destination: asString(fp.destination, '浜屋'),
-          unitType: pickOne(fp.unitType, FLOOR_PRICE_UNIT_TYPES, '個'),
-          unitPrice: asNonNegativeInt(fp.unitPrice),
-          conditionNote: asString(fp.conditionNote),
-          updatedAt: asString(fp.updatedAt, nowIso),
-        };
-      })
-    : [];
+  const rawPriceList = Array.isArray(obj.priceMasters)
+    ? obj.priceMasters
+    : Array.isArray(obj.floorPrices)
+      ? obj.floorPrices
+      : [];
+
+  const priceMasters: PriceMasterItem[] = rawPriceList.map((entry) => {
+    const fp = (entry ?? {}) as Record<string, unknown>;
+    const buyerName =
+      asString(fp.buyerName).trim() || asString(fp.destination).trim() || '浜屋';
+    return {
+      id: asNonEmptyString(fp.id, 'priceMaster.id'),
+      category: normalizePriceCategory(fp.category),
+      name: asNonEmptyString(fp.name, 'priceMaster.name'),
+      conditionNote: asString(fp.conditionNote),
+      unitPrice: asNonNegativeInt(fp.unitPrice),
+      unitType: pickOne(fp.unitType, PRICE_MASTER_UNIT_TYPES, '個'),
+      buyerName,
+      updatedAt: asString(fp.updatedAt, nowIso),
+    };
+  });
 
   const marketingCosts: MarketingCost[] = Array.isArray(obj.marketingCosts)
     ? obj.marketingCosts.map((entry) => {
@@ -294,13 +317,14 @@ function validateAndNormalizeDataset(raw: unknown): KaitoriDataset {
   };
 
   return {
-    version: typeof obj.version === 'number' ? obj.version : 4,
+    version: typeof obj.version === 'number' ? obj.version : 5,
     exportedAt: asString(obj.exportedAt, nowIso),
     customers,
     deals,
     items,
     sales,
-    floorPrices,
+    floorPrices: priceMasters,
+    priceMasters,
     marketingCosts,
     settings,
   };
@@ -332,9 +356,12 @@ export class LocalStorageRepository implements IKaitoriRepository {
   }
 
   private writeRaw(dataset: KaitoriDataset): KaitoriDataset {
+    const normalizedPriceMasters = dataset.priceMasters ?? dataset.floorPrices ?? [];
     const updated: KaitoriDataset = {
       ...dataset,
-      version: 4,
+      floorPrices: normalizedPriceMasters,
+      priceMasters: normalizedPriceMasters,
+      version: 5,
       exportedAt: new Date().toISOString(),
     };
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -355,6 +382,7 @@ export class LocalStorageRepository implements IKaitoriRepository {
     const alreadyInitialized = window.localStorage.getItem(INITIALIZED_STORAGE_KEY) === 'true';
     const rawStr = window.localStorage.getItem(DATA_STORAGE_KEY);
     let hasFloorPricesArray = false;
+    let hasPriceMastersArray = false;
     let hasMarketingCostsArray = false;
     let hasSettingsObject = false;
     if (rawStr) {
@@ -362,6 +390,9 @@ export class LocalStorageRepository implements IKaitoriRepository {
         const parsedRaw = JSON.parse(rawStr);
         hasFloorPricesArray = Boolean(
           parsedRaw && typeof parsedRaw === 'object' && Array.isArray(parsedRaw.floorPrices),
+        );
+        hasPriceMastersArray = Boolean(
+          parsedRaw && typeof parsedRaw === 'object' && Array.isArray(parsedRaw.priceMasters),
         );
         hasMarketingCostsArray = Boolean(
           parsedRaw && typeof parsedRaw === 'object' && Array.isArray(parsedRaw.marketingCosts),
@@ -374,6 +405,7 @@ export class LocalStorageRepository implements IKaitoriRepository {
         );
       } catch {
         hasFloorPricesArray = false;
+        hasPriceMastersArray = false;
         hasMarketingCostsArray = false;
         hasSettingsObject = false;
       }
@@ -382,8 +414,17 @@ export class LocalStorageRepository implements IKaitoriRepository {
     const migrateExisting = (dataset: KaitoriDataset): KaitoriDataset => {
       let changed = false;
       let next = dataset;
-      if (!hasFloorPricesArray) {
-        next = { ...next, floorPrices: createSeedFloorPrices() };
+      if (!hasFloorPricesArray && !hasPriceMastersArray) {
+        const seedMasters = createSeedPriceMasters();
+        next = { ...next, floorPrices: seedMasters, priceMasters: seedMasters };
+        changed = true;
+      } else if (!hasPriceMastersArray) {
+        // v1〜v4からの移行：ユーザー追加分を保持しつつ旧fp_seed_*を新PriceMasterItem 15件へ更新
+        const customUserMasters = next.floorPrices.filter(
+          (item) => !item.id.startsWith('fp_seed_') && !item.id.startsWith('pm_seed_'),
+        );
+        const upgradedMasters = [...customUserMasters, ...createSeedPriceMasters()];
+        next = { ...next, floorPrices: upgradedMasters, priceMasters: upgradedMasters };
         changed = true;
       }
       if (!hasMarketingCostsArray) {
@@ -535,21 +576,59 @@ export class LocalStorageRepository implements IKaitoriRepository {
     this.writeRaw(data);
   }
 
-  async listFloorPrices(): Promise<FloorPriceItem[]> {
-    return (await this.getAll()).floorPrices;
+  async listPriceMasters(): Promise<PriceMasterItem[]> {
+    const data = await this.getAll();
+    return data.priceMasters ?? data.floorPrices;
   }
 
-  async saveFloorPrice(item: FloorPriceItem): Promise<FloorPriceItem> {
+  async savePriceMaster(item: PriceMasterItem): Promise<PriceMasterItem> {
     const data = await this.getAll();
-    data.floorPrices = upsertById(data.floorPrices, item);
+    const current = data.priceMasters ?? data.floorPrices;
+    const next = upsertById(current, item);
+    data.floorPrices = next;
+    data.priceMasters = next;
     this.writeRaw(data);
     return item;
   }
 
-  async deleteFloorPrice(id: string): Promise<void> {
+  async savePriceMastersBulk(
+    itemsToSave: PriceMasterItem[],
+    mode: 'merge' | 'replace' = 'merge',
+  ): Promise<PriceMasterItem[]> {
     const data = await this.getAll();
-    data.floorPrices = data.floorPrices.filter((fp) => fp.id !== id);
+    let next: PriceMasterItem[];
+    if (mode === 'replace') {
+      next = [...itemsToSave];
+    } else {
+      next = [...(data.priceMasters ?? data.floorPrices)];
+      for (const item of itemsToSave) {
+        next = upsertById(next, item);
+      }
+    }
+    data.floorPrices = next;
+    data.priceMasters = next;
     this.writeRaw(data);
+    return next;
+  }
+
+  async deletePriceMaster(id: string): Promise<void> {
+    const data = await this.getAll();
+    const next = (data.priceMasters ?? data.floorPrices).filter((fp) => fp.id !== id);
+    data.floorPrices = next;
+    data.priceMasters = next;
+    this.writeRaw(data);
+  }
+
+  async listFloorPrices(): Promise<FloorPriceItem[]> {
+    return this.listPriceMasters();
+  }
+
+  async saveFloorPrice(item: FloorPriceItem): Promise<FloorPriceItem> {
+    return this.savePriceMaster(item);
+  }
+
+  async deleteFloorPrice(id: string): Promise<void> {
+    return this.deletePriceMaster(id);
   }
 
   async listMarketingCosts(): Promise<MarketingCost[]> {

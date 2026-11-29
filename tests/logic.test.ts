@@ -27,17 +27,25 @@ import {
   buildEcGbpListingCsv,
   buildInventoryValuationCsv,
   buildKobutsuLedgerCsv,
+  buildPriceMasterCsv,
   DEAL_PROFIT_TAX_HEADERS,
   EC_GBP_LISTING_HEADERS,
   INVENTORY_VALUATION_HEADERS,
   KOBUTSU_LEDGER_HEADERS,
+  parsePriceMasterCsv,
+  PRICE_MASTER_CSV_HEADERS,
 } from '../src/utils/csvExport';
 import {
   buildCopyableSasagePrompt,
   generateDemoSasageDraft,
   requiresAuthenticityHighlight,
 } from '../src/services/aiService';
-import { createSeedDataset, createSeedFloorPrices, createSeedSettings } from '../src/repositories/seedData';
+import {
+  createSeedDataset,
+  createSeedFloorPrices,
+  createSeedPriceMasters,
+  createSeedSettings,
+} from '../src/repositories/seedData';
 import { validateAndNormalizeDataset } from '../src/repositories/LocalStorageRepository';
 import type { Customer, Deal, FloorPriceItem, Item, MarketingCost, Sale } from '../src/types/domain';
 
@@ -300,45 +308,56 @@ test('parseDecimalInput handles full-width decimals, commas, percentages, and in
   assert.equal(parseDecimalInput('abc'), 0);
 });
 
-test('calculateReverseAppraisal computes break-even, recommended price, offer range, and risk flags', () => {
-  // 売価15,000円 / ヤフオク10%(1,500) / 送料1,000 / 粗利率30%(4,500)
-  const resRate = calculateReverseAppraisal({
-    expectedSalePrice: 15000,
-    feeRatePercent: 10,
+test('calculateReverseAppraisal computes break-even, labor deduction, 50-100% range, and reference sub-ranges', () => {
+  // 売価20,000円 / 自社EC 3.6%(720) / 送料1,000 / 作業費600 / 粗利率40%(8,000)
+  const resEc = calculateReverseAppraisal({
+    expectedSalePrice: 20000,
+    feeRatePercent: 3.6,
     estimatedShippingCost: 1000,
+    estimatedLaborCost: 600,
     targetMode: 'rate',
-    targetMarginPercent: 30,
+    targetMarginPercent: 40,
     targetProfitAmount: 0,
   });
-  assert.equal(resRate.feeAmount, 1500);
-  assert.equal(resRate.breakEvenBuyPrice, 12500);
-  assert.equal(resRate.desiredProfit, 4500);
-  assert.equal(resRate.recommendedBuyPrice, 8000);
-  assert.equal(resRate.offerRangeMin, 5600);
-  assert.equal(resRate.offerRangeMax, 8000);
-  assert.equal(resRate.isDeficitRisk, false);
-  assert.equal(resRate.isTargetUnreachable, false);
+  assert.equal(resEc.feeAmount, 720);
+  assert.equal(resEc.estimatedLaborCost, 600);
+  // 損益分岐点: 20000 - 720 - 1000 - 600 = 17680
+  assert.equal(resEc.breakEvenBuyPrice, 17680);
+  assert.equal(resEc.desiredProfit, 8000);
+  // 推奨買取: 17680 - 8000 = 9680
+  assert.equal(resEc.recommendedBuyPrice, 9680);
+  assert.equal(resEc.offerRangeHalfMin, 4840); // 50%
+  assert.equal(resEc.offerRangeMax, 9680); // 100%
+  assert.equal(resEc.retail20Min, 4000);
+  assert.equal(resEc.retail50Max, 10000);
+  assert.equal(resEc.market60Price, 12000);
+  assert.equal(resEc.marketBuy30Min, 6000);
+  assert.equal(resEc.marketBuy40Max, 8000);
+  assert.equal(resEc.isDeficitRisk, false);
+  assert.equal(resEc.isTargetUnreachable, false);
 
-  // 目標利益額モード（利益5,000円固定 / 手動手数料15%）
+  // 目標利益額モード（利益5,000円固定 / Amazon 15%）
   const resAmount = calculateReverseAppraisal({
     expectedSalePrice: 20000,
     feeRatePercent: 15,
     estimatedShippingCost: 1500,
+    estimatedLaborCost: 0,
     targetMode: 'amount',
     targetMarginPercent: 0,
     targetProfitAmount: 5000,
   });
   assert.equal(resAmount.breakEvenBuyPrice, 15500);
   assert.equal(resAmount.recommendedBuyPrice, 10500);
-  assert.equal(resAmount.offerRangeMin, 7350);
+  assert.equal(resAmount.offerRangeHalfMin, 5250);
 
-  // 赤字リスク（売価より送料+手数料が大きい）
+  // 赤字リスク（売価より送料+手数料+作業費が大きい）
   const resDeficit = calculateReverseAppraisal({
     expectedSalePrice: 1000,
     feeRatePercent: 10,
-    estimatedShippingCost: 1200,
+    estimatedShippingCost: 800,
+    estimatedLaborCost: 500,
     targetMode: 'rate',
-    targetMarginPercent: 20,
+    targetMarginPercent: 40,
     targetProfitAmount: 0,
   });
   assert.equal(resDeficit.breakEvenBuyPrice, 0);
@@ -346,24 +365,77 @@ test('calculateReverseAppraisal computes break-even, recommended price, offer ra
   assert.equal(resDeficit.isDeficitRisk, true);
 });
 
-test('calculateFloorEstimate aggregates item counts, kg decimals, and destination subtotals', () => {
-  const seeds = createSeedFloorPrices(new Date(2026, 10, 28));
+test('calculateFloorEstimate aggregates 台/個/kg/g items and buyerName subtotals cleanly', () => {
+  const seeds = createSeedPriceMasters(new Date(2026, 10, 28));
   assert.equal(seeds.length, 15);
+  assert.equal(createSeedFloorPrices(new Date(2026, 10, 28)).length, 15);
 
-  const ac: FloorPriceItem = seeds[0]; // エアコン100V 4,500円/個 (浜屋)
-  const copper: FloorPriceItem = seeds[11]; // 被覆銅線 480円/kg (スクラップ屋)
+  // 4単位（台・個・kg・g）すべてがシードに含まれている
+  const unitSet = new Set(seeds.map((s) => s.unitType));
+  assert.ok(unitSet.has('台') && unitSet.has('個') && unitSet.has('kg') && unitSet.has('g'));
+
+  const ac = seeds[0]; // エアコン100V 4,800円/台 (浜屋)
+  const gold = seeds[5]; // K18 9,800円/g (地金業販)
+  const copper = seeds[11]; // 被覆銅線 520円/kg (地元スクラップ)
 
   const est = calculateFloorEstimate([
-    { item: ac, quantity: 2 },
-    { item: copper, quantity: 10.5 },
+    { item: ac, quantity: 2 }, // 9600
+    { item: copper, quantity: 10.5 }, // 5460
+    { item: gold, quantity: 3.5 }, // 34300
   ]);
-  assert.equal(est.lines.length, 2);
-  assert.equal(est.grandTotal, 14040); // 9000 + 5040
-  assert.equal(est.byDestination.length, 2);
-  assert.equal(est.byDestination[0].destination, '浜屋');
-  assert.equal(est.byDestination[0].subtotal, 9000);
-  assert.equal(est.byDestination[1].destination, 'スクラップ屋');
-  assert.equal(est.byDestination[1].subtotal, 5040);
+  assert.equal(est.lines.length, 3);
+  assert.equal(est.grandTotal, 49360);
+  assert.equal(est.byDestination.length, 3);
+  assert.equal(est.byDestination[0].buyerName, '地金業販');
+  assert.equal(est.byDestination[0].subtotal, 34300);
+});
+
+test('buildPriceMasterCsv and parsePriceMasterCsv roundtrip and normalize legacy datasets', () => {
+  const seeds = createSeedPriceMasters(new Date(2026, 10, 28));
+  const exported = buildPriceMasterCsv(seeds);
+  assert.ok(exported.csv.startsWith('\uFEFF'));
+  assert.equal(exported.rowCount, 15);
+  const firstLine = exported.csv.slice(1).split('\r\n')[0];
+  assert.equal(firstLine, PRICE_MASTER_CSV_HEADERS.join(','));
+
+  // 単価改定＋新規行追加CSV（全角・カンマ単価＆IDマッチング確認）
+  const customCsv = [
+    '\uFEFFID,カテゴリ,品名,条件メモ,最低保証単価(税込),単位,持ち込み先業者名',
+    `${seeds[0].id},エアコン・冷蔵庫,${seeds[0].name},更新テスト,"５，２００円",台,浜屋`,
+    ',貴金属・その他,Pt900 プラチナスクラップ,刻印確認済,"4,500",g,地金業販',
+  ].join('\r\n');
+
+  const parsed = parsePriceMasterCsv(customCsv, seeds);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].id, seeds[0].id);
+  assert.equal(parsed[0].unitPrice, 5200);
+  assert.equal(parsed[1].unitType, 'g');
+  assert.equal(parsed[1].unitPrice, 4500);
+  assert.equal(parsed[1].buyerName, '地金業販');
+
+  // 旧v2/v3形式の floorPrices（destination + 旧カテゴリ名）のマイグレーション検証
+  const normalized = validateAndNormalizeDataset({
+    version: 3,
+    customers: [],
+    deals: [],
+    items: [],
+    sales: [],
+    floorPrices: [
+      {
+        id: 'fp_custom_1',
+        name: '旧形式カスタムアルミ',
+        category: '非鉄金属・銅線',
+        destination: 'テストスクラップ業者',
+        unitType: 'kg',
+        unitPrice: 300,
+        conditionNote: '',
+        updatedAt: '2026-11-20T00:00:00Z',
+      },
+    ],
+  });
+  assert.equal(normalized.priceMasters?.length, 1);
+  assert.equal(normalized.priceMasters?.[0].category, '金属スクラップ');
+  assert.equal(normalized.priceMasters?.[0].buyerName, 'テストスクラップ業者');
 });
 
 test('calculateChannelFunnelMetrics computes funnel rates, CPA, avg profit, ROI, and alert flags', () => {

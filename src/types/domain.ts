@@ -238,39 +238,45 @@ export interface Sale {
 export const APPRAISAL_CHANNEL_PRESETS = [
   { id: 'ヤフオク', label: 'ヤフオク', feeRate: 10 },
   { id: 'メルカリShops', label: 'メルカリShops', feeRate: 10 },
-  { id: '自社EC・地域直販', label: '自社EC・地域直販', feeRate: 4 },
+  { id: 'Amazon', label: 'Amazon', feeRate: 15 },
   { id: '古物市場', label: '古物市場', feeRate: 10 },
-  { id: '業販', label: '業販', feeRate: 0 },
-  { id: '浜屋・スクラップ', label: '浜屋・スクラップ', feeRate: 0 },
+  { id: '業販・スクラップ', label: '業販・スクラップ', feeRate: 0 },
+  { id: '自社EC', label: '自社EC', feeRate: 3.6 },
   { id: '手動入力', label: '手動入力', feeRate: null },
 ] as const;
 export type AppraisalChannelId = (typeof APPRAISAL_CHANNEL_PRESETS)[number]['id'];
 
-export const FLOOR_PRICE_CATEGORIES = [
-  'エアコン・空調',
-  '大型・生活家電',
-  'PC・デジタル',
+export const PRICE_MASTER_CATEGORIES = [
+  'エアコン・冷蔵庫',
+  'TV・PC・スマホ',
   'ゲーム機',
-  'ミシン・趣味',
-  '非鉄金属・銅線',
-  '鉄・雑品スクラップ',
-  'その他',
+  '家電・ミシン・楽器',
+  '金属スクラップ',
+  '基板・雑品',
+  '貴金属・その他',
 ] as const;
-export type FloorPriceCategory = (typeof FLOOR_PRICE_CATEGORIES)[number];
+export type PriceMasterCategory = (typeof PRICE_MASTER_CATEGORIES)[number];
 
-export const FLOOR_PRICE_UNIT_TYPES = ['個', 'kg'] as const;
-export type FloorPriceUnitType = (typeof FLOOR_PRICE_UNIT_TYPES)[number];
+export const PRICE_MASTER_UNIT_TYPES = ['個', 'kg', 'g', '台'] as const;
+export type PriceMasterUnitType = (typeof PRICE_MASTER_UNIT_TYPES)[number];
 
-export interface FloorPriceItem {
+export interface PriceMasterItem {
   id: string;
+  category: string;
   name: string;
-  category: FloorPriceCategory;
-  destination: string;
-  unitType: FloorPriceUnitType;
-  unitPrice: number;
   conditionNote: string;
+  unitPrice: number;
+  unitType: PriceMasterUnitType;
+  buyerName: string;
   updatedAt: string;
 }
+
+// 既存コード互換エイリアス
+export const FLOOR_PRICE_CATEGORIES = PRICE_MASTER_CATEGORIES;
+export type FloorPriceCategory = PriceMasterCategory;
+export const FLOOR_PRICE_UNIT_TYPES = PRICE_MASTER_UNIT_TYPES;
+export type FloorPriceUnitType = PriceMasterUnitType;
+export type FloorPriceItem = PriceMasterItem;
 
 export interface QuickEntryDraft {
   totalBuyPrice: number;
@@ -310,7 +316,8 @@ export interface KaitoriDataset {
   deals: Deal[];
   items: Item[];
   sales: Sale[];
-  floorPrices: FloorPriceItem[];
+  floorPrices: PriceMasterItem[];
+  priceMasters?: PriceMasterItem[];
   marketingCosts: MarketingCost[];
   settings?: AppSettings;
 }

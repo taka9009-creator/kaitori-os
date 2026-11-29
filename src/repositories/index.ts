@@ -12,5 +12,7 @@ export {
   createSeedDataset,
   createSeedFloorPrices,
   createSeedMarketingCosts,
+  createSeedPriceMasters,
+  createSeedSettings,
 } from './seedData';
 export { LocalStorageRepository, validateAndNormalizeDataset } from './LocalStorageRepository';

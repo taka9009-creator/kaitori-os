@@ -6,6 +6,7 @@ import type {
   Item,
   KaitoriDataset,
   MarketingCost,
+  PriceMasterItem,
   Sale,
 } from '../types/domain';
 
@@ -34,6 +35,15 @@ export interface IKaitoriRepository {
   saveSale(sale: Sale): Promise<Sale>;
   deleteSale(id: string): Promise<void>;
 
+  listPriceMasters(): Promise<PriceMasterItem[]>;
+  savePriceMaster(item: PriceMasterItem): Promise<PriceMasterItem>;
+  savePriceMastersBulk(
+    items: PriceMasterItem[],
+    mode?: 'merge' | 'replace',
+  ): Promise<PriceMasterItem[]>;
+  deletePriceMaster(id: string): Promise<void>;
+
+  // 既存互換メソッド
   listFloorPrices(): Promise<FloorPriceItem[]>;
   saveFloorPrice(item: FloorPriceItem): Promise<FloorPriceItem>;
   deleteFloorPrice(id: string): Promise<void>;

@@ -1,6 +1,15 @@
-import type { ConditionRank, Customer, Deal, Item, Sale } from '../types/domain';
+import {
+  PRICE_MASTER_UNIT_TYPES,
+  type ConditionRank,
+  type Customer,
+  type Deal,
+  type Item,
+  type PriceMasterItem,
+  type PriceMasterUnitType,
+  type Sale,
+} from '../types/domain';
 import { calculateDealFinancials, calculateStagnation } from './calculations';
-import { normalizeNumericString, todayISO } from './format';
+import { generateId, normalizeNumericString, parseMoneyInput, todayISO } from './format';
 
 /**
  * RFC 4180 に従いCSVセル値をエスケープする。
@@ -680,4 +689,209 @@ export function buildEcGbpListingCsv({
     csv: buildBomCsv(EC_GBP_LISTING_HEADERS, rows),
     rowCount: rows.length,
   };
+}
+
+// =============================================================================
+// 5. 最低保証（下限）価格早見表マスタ CSVエクスポート／インポート
+// =============================================================================
+
+export const PRICE_MASTER_CSV_HEADERS = [
+  'ID',
+  'カテゴリ',
+  '品名',
+  '条件メモ',
+  '最低保証単価(税込)',
+  '単位',
+  '持ち込み先業者名',
+  '更新日時',
+] as const;
+
+export interface PriceMasterCsvResult {
+  csv: string;
+  rowCount: number;
+}
+
+/**
+ * PriceMasterItem 一覧を業者価格表更新・バックアップ対応の UTF-8 BOM付きCSV として出力する。
+ */
+export function buildPriceMasterCsv(items: PriceMasterItem[]): PriceMasterCsvResult {
+  const rows = items.map((item) => [
+    item.id,
+    item.category,
+    item.name,
+    item.conditionNote,
+    item.unitPrice,
+    item.unitType,
+    item.buyerName,
+    item.updatedAt,
+  ]);
+  return {
+    csv: buildBomCsv(PRICE_MASTER_CSV_HEADERS, rows),
+    rowCount: rows.length,
+  };
+}
+
+/**
+ * RFC 4180 に準拠してCSV文字列を行・セルの2次元配列へパースする（BOM除去・引用符内改行/カンマ対応）。
+ */
+export function parseCsvRows(rawText: string): string[][] {
+  const text = rawText.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r') {
+      if (text[i + 1] === '\n') i += 1;
+      row.push(cell);
+      if (row.some((c) => c.trim().length > 0)) rows.push(row);
+      row = [];
+      cell = '';
+    } else if (ch === '\n') {
+      row.push(cell);
+      if (row.some((c) => c.trim().length > 0)) rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    if (row.some((c) => c.trim().length > 0)) rows.push(row);
+  }
+  return rows;
+}
+
+function normalizePriceUnitType(raw: string): PriceMasterUnitType {
+  const trimmed = raw.trim().toLowerCase();
+  if ((PRICE_MASTER_UNIT_TYPES as readonly string[]).includes(raw.trim())) {
+    return raw.trim() as PriceMasterUnitType;
+  }
+  if (trimmed === 'ｋｇ' || trimmed.includes('キロ') || trimmed === 'kg') return 'kg';
+  if (trimmed === 'ｇ' || trimmed.includes('グラム') || trimmed === 'g') return 'g';
+  if (trimmed.includes('台')) return '台';
+  return '個';
+}
+
+/**
+ * 業者価格表やエクスポート済みCSVを読み込み、PriceMasterItem[] に変換する。
+ * 既存IDまたは「品名+持ち込み先」が一致する場合はIDを維持して上書き更新できるようにする。
+ */
+export function parsePriceMasterCsv(
+  rawCsv: string,
+  existingItems: PriceMasterItem[] = [],
+): PriceMasterItem[] {
+  const rows = parseCsvRows(rawCsv);
+  if (rows.length === 0) {
+    throw new Error('CSVファイルに有効な行が見つかりません。');
+  }
+
+  const headerRow = rows[0].map((h) => h.trim());
+  const looksLikeHeader = headerRow.some((h) =>
+    /^(ID|id|カテゴリ|品名|品目名|単価|最低保証単価|単位|持ち込み先|業者)/.test(h),
+  );
+
+  const findCol = (patterns: RegExp[]): number =>
+    headerRow.findIndex((h) => patterns.some((p) => p.test(h)));
+
+  const colMap = looksLikeHeader
+    ? {
+        id: findCol([/^id$/i, /^マスタid$/i]),
+        category: findCol([/カテゴリ/, /分類/]),
+        name: findCol([/^品名$/, /^品目名$/, /商品名/]),
+        conditionNote: findCol([/条件/, /備考/, /メモ/]),
+        unitPrice: findCol([/単価/, /価格/, /保証/]),
+        unitType: findCol([/単位/]),
+        buyerName: findCol([/持ち込み先/, /業者/, /売却先/]),
+      }
+    : {
+        id: 0,
+        category: 1,
+        name: 2,
+        conditionNote: 3,
+        unitPrice: 4,
+        unitType: 5,
+        buyerName: 6,
+      };
+
+  const dataRows = looksLikeHeader ? rows.slice(1) : rows;
+  const existingById = new Map(existingItems.map((i) => [i.id, i]));
+  const existingByComposite = new Map(
+    existingItems.map((i) => [`${i.name.trim()}__${i.buyerName.trim()}`, i]),
+  );
+
+  const nowIso = new Date().toISOString();
+  const parsedItems: PriceMasterItem[] = [];
+
+  for (const row of dataRows) {
+    const getCell = (idx: number): string => (idx >= 0 && idx < row.length ? row[idx].trim() : '');
+
+    // ヘッダなし簡易4列〜7列にも対応（カテゴリ, 品名, 単価, 単位, 持ち込み先）
+    let rawId = getCell(colMap.id);
+    let category = getCell(colMap.category) || '貴金属・その他';
+    let name = getCell(colMap.name);
+    let conditionNote = getCell(colMap.conditionNote);
+    let unitPrice = parseMoneyInput(getCell(colMap.unitPrice));
+    let unitTypeRaw = getCell(colMap.unitType);
+    let buyerName = getCell(colMap.buyerName);
+
+    // もし標準8列ではなく先頭がIDでない場合（例: 品名,単価,単位,持ち込み先 等）のフォールバック
+    if (!looksLikeHeader && row.length <= 5 && !name && row.length >= 2) {
+      category = row[0]?.trim() || '貴金属・その他';
+      name = row[1]?.trim() || '';
+      unitPrice = parseMoneyInput(row[2] ?? '');
+      unitTypeRaw = row[3] ?? '個';
+      buyerName = row[4]?.trim() || '浜屋';
+      conditionNote = '';
+      rawId = '';
+    }
+
+    if (!name) continue;
+    const cleanBuyer = buyerName || '浜屋';
+    const matched =
+      (rawId ? existingById.get(rawId) : undefined) ??
+      existingByComposite.get(`${name}__${cleanBuyer}`);
+
+    parsedItems.push({
+      id: matched?.id ?? (rawId || generateId('pm')),
+      category,
+      name,
+      conditionNote,
+      unitPrice,
+      unitType: normalizePriceUnitType(unitTypeRaw || '個'),
+      buyerName: cleanBuyer,
+      updatedAt: nowIso,
+    });
+  }
+
+  if (parsedItems.length === 0) {
+    throw new Error(
+      'CSVから有効な価格マスタ行を取り込めませんでした。「品名」「最低保証単価」などの列が含まれているか確認してください。',
+    );
+  }
+
+  return parsedItems;
 }

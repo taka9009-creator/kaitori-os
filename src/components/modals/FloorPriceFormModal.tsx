@@ -1,11 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { useAppData } from '../../context/AppDataContext';
 import {
-  FLOOR_PRICE_CATEGORIES,
-  FLOOR_PRICE_UNIT_TYPES,
-  type FloorPriceCategory,
-  type FloorPriceItem,
-  type FloorPriceUnitType,
+  PRICE_MASTER_CATEGORIES,
+  PRICE_MASTER_UNIT_TYPES,
+  type PriceMasterItem,
+  type PriceMasterUnitType,
 } from '../../types/domain';
 import { generateId } from '../../utils/format';
 import { CurrencyInput } from '../common/CurrencyInput';
@@ -14,16 +13,17 @@ import { Modal } from '../common/Modal';
 interface FloorPriceFormModalProps {
   isOpen: boolean;
   onClose: () => void;
-  editingItem?: FloorPriceItem | null;
+  editingItem?: PriceMasterItem | null;
 }
 
-const DESTINATION_PRESETS = [
+const BUYER_PRESETS = [
   '浜屋',
-  'スクラップ屋',
+  '地元スクラップ',
   '貿易ヤード',
+  '古物市場',
   'ゲーム業販',
   'PC専門業販',
-  '業販（輸出）',
+  '地金業販',
 ];
 
 export function FloorPriceFormModal({
@@ -31,12 +31,12 @@ export function FloorPriceFormModal({
   onClose,
   editingItem = null,
 }: FloorPriceFormModalProps) {
-  const { saveFloorPrice } = useAppData();
+  const { savePriceMaster } = useAppData();
 
   const [name, setName] = useState('');
-  const [category, setCategory] = useState<FloorPriceCategory>('エアコン・空調');
-  const [destination, setDestination] = useState('浜屋');
-  const [unitType, setUnitType] = useState<FloorPriceUnitType>('個');
+  const [category, setCategory] = useState<string>(PRICE_MASTER_CATEGORIES[0]);
+  const [buyerName, setBuyerName] = useState('浜屋');
+  const [unitType, setUnitType] = useState<PriceMasterUnitType>('台');
   const [unitPrice, setUnitPrice] = useState(0);
   const [conditionNote, setConditionNote] = useState('');
   const [error, setError] = useState('');
@@ -47,20 +47,29 @@ export function FloorPriceFormModal({
     if (editingItem) {
       setName(editingItem.name);
       setCategory(editingItem.category);
-      setDestination(editingItem.destination);
+      setBuyerName(editingItem.buyerName);
       setUnitType(editingItem.unitType);
       setUnitPrice(editingItem.unitPrice);
       setConditionNote(editingItem.conditionNote);
     } else {
       setName('');
-      setCategory('エアコン・空調');
-      setDestination('浜屋');
-      setUnitType('個');
+      setCategory(PRICE_MASTER_CATEGORIES[0]);
+      setBuyerName('浜屋');
+      setUnitType('台');
       setUnitPrice(0);
       setConditionNote('');
     }
     setError('');
   }, [editingItem, isOpen]);
+
+  const categoryOptions = Array.from(
+    new Set([
+      ...PRICE_MASTER_CATEGORIES,
+      ...(category && !(PRICE_MASTER_CATEGORIES as readonly string[]).includes(category)
+        ? [category]
+        : []),
+    ]),
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -68,28 +77,28 @@ export function FloorPriceFormModal({
       setError('品目名を入力してください。');
       return;
     }
-    if (!destination.trim()) {
-      setError('持ち込み先を入力してください。');
+    if (!buyerName.trim()) {
+      setError('持ち込み先業者名を入力してください。');
       return;
     }
     if (unitPrice <= 0) {
-      setError('最低買取単価は1円以上を入力してください。');
+      setError('最低保証単価は1円以上を入力してください。');
       return;
     }
 
     setSubmitting(true);
     try {
-      const payload: FloorPriceItem = {
-        id: editingItem?.id ?? generateId('fp'),
+      const payload: PriceMasterItem = {
+        id: editingItem?.id ?? generateId('pm'),
+        category: category.trim() || PRICE_MASTER_CATEGORIES[0],
         name: name.trim(),
-        category,
-        destination: destination.trim(),
-        unitType,
-        unitPrice,
         conditionNote: conditionNote.trim(),
+        unitPrice,
+        unitType,
+        buyerName: buyerName.trim(),
         updatedAt: new Date().toISOString(),
       };
-      await saveFloorPrice(payload);
+      await savePriceMaster(payload);
       onClose();
     } finally {
       setSubmitting(false);
@@ -100,8 +109,8 @@ export function FloorPriceFormModal({
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title={editingItem ? '最低保証単価マスタを編集' : '新規 最低保証単価を追加'}
-      subtitle="現場での下限ラインを即確認できるよう持ち込み先と単価を登録します"
+      title={editingItem ? '最低保証価格マスタを編集' : '新規 最低保証価格マスタを追加'}
+      subtitle="現場での下限ラインを即確認できるよう持ち込み先業者・単位・単価を登録します"
       size="lg"
       footer={
         <>
@@ -133,13 +142,13 @@ export function FloorPriceFormModal({
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="sm:col-span-2">
             <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-              品目名 <span className="text-red-600">*</span>
+              品名 <span className="text-red-600">*</span>
             </label>
             <input
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例：ルームエアコン 100V / ピカ銅（特号銅線）"
+              placeholder="例：エアコン R410A/R32 100V 上・リモコン付 / 銅線ピカ線"
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm focus:border-[#1E3A8A] focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/15"
             />
           </div>
@@ -148,10 +157,10 @@ export function FloorPriceFormModal({
             <label className="mb-1.5 block text-xs font-semibold text-slate-700">カテゴリ</label>
             <select
               value={category}
-              onChange={(e) => setCategory(e.target.value as FloorPriceCategory)}
+              onChange={(e) => setCategory(e.target.value)}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm focus:border-[#1E3A8A] focus:outline-none"
             >
-              {FLOOR_PRICE_CATEGORIES.map((cat) => (
+              {categoryOptions.map((cat) => (
                 <option key={cat} value={cat}>
                   {cat}
                 </option>
@@ -161,19 +170,19 @@ export function FloorPriceFormModal({
 
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-slate-700">単価単位</label>
-            <div className="grid grid-cols-2 gap-2">
-              {FLOOR_PRICE_UNIT_TYPES.map((unit) => (
+            <div className="grid grid-cols-4 gap-1.5">
+              {PRICE_MASTER_UNIT_TYPES.map((unit) => (
                 <button
                   key={unit}
                   type="button"
                   onClick={() => setUnitType(unit)}
-                  className={`min-h-[42px] rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                  className={`min-h-[42px] rounded-lg border px-2 py-2 text-xs font-semibold transition-colors ${
                     unitType === unit
                       ? 'border-[#1E3A8A] bg-[#1E3A8A] text-white'
                       : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
-                  円 / {unit}
+                  円/{unit}
                 </button>
               ))}
             </div>
@@ -181,23 +190,23 @@ export function FloorPriceFormModal({
 
           <div className="sm:col-span-2">
             <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-              持ち込み先・処分ルート <span className="text-red-600">*</span>
+              持ち込み先業者名 <span className="text-red-600">*</span>
             </label>
             <input
               type="text"
-              value={destination}
-              onChange={(e) => setDestination(e.target.value)}
-              placeholder="例：浜屋 / スクラップ屋 / 貿易ヤード"
+              value={buyerName}
+              onChange={(e) => setBuyerName(e.target.value)}
+              placeholder="例：浜屋 / 地元スクラップ / 古物市場"
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm focus:border-[#1E3A8A] focus:outline-none"
             />
             <div className="mt-2 flex flex-wrap gap-1.5">
-              {DESTINATION_PRESETS.map((preset) => (
+              {BUYER_PRESETS.map((preset) => (
                 <button
                   key={preset}
                   type="button"
-                  onClick={() => setDestination(preset)}
+                  onClick={() => setBuyerName(preset)}
                   className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
-                    destination === preset
+                    buyerName === preset
                       ? 'border-[#1E3A8A] bg-blue-50 text-[#1E3A8A]'
                       : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
                   }`}
@@ -210,20 +219,20 @@ export function FloorPriceFormModal({
 
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-              最低保証単価（円 / {unitType}） <span className="text-red-600">*</span>
+              最低保証単価（税込・円 / {unitType}） <span className="text-red-600">*</span>
             </label>
             <CurrencyInput value={unitPrice} onChange={setUnitPrice} />
           </div>
 
           <div className="sm:col-span-2">
             <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-              買取条件・注意点メモ
+              条件メモ（年式・メーカー・付属品・欠品減額など）
             </label>
             <textarea
               rows={2}
               value={conditionNote}
               onChange={(e) => setConditionNote(e.target.value)}
-              placeholder="例：リモコンなし減額なし・年式制限・プラグ切り落とし推奨など"
+              placeholder="例：リモコンなし-500円・製造7年以内・プラグ切り落とし推奨など"
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-[#1E3A8A] focus:outline-none"
             />
           </div>

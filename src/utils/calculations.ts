@@ -287,6 +287,7 @@ export interface ReverseAppraisalInput {
   expectedSalePrice: number;
   feeRatePercent: number;
   estimatedShippingCost: number;
+  estimatedLaborCost?: number;
   targetMode: 'rate' | 'amount';
   targetMarginPercent: number;
   targetProfitAmount: number;
@@ -297,11 +298,18 @@ export interface ReverseAppraisalResult {
   feeRatePercent: number;
   feeAmount: number;
   estimatedShippingCost: number;
+  estimatedLaborCost: number;
   desiredProfit: number;
   breakEvenBuyPrice: number;
   recommendedBuyPrice: number;
-  offerRangeMin: number;
-  offerRangeMax: number;
+  offerRangeHalfMin: number; // 推奨買取価格の50%
+  offerRangeMin: number; // 推奨買取価格の70%（既存互換）
+  offerRangeMax: number; // 推奨買取価格の100%
+  retail20Min: number; // 中古販売相場の20%目安
+  retail50Max: number; // 中古販売相場の50%目安
+  market60Price: number; // 市場相場6割目安
+  marketBuy30Min: number; // 市場相場6割時の買取3割目安
+  marketBuy40Max: number; // 市場相場6割時の買取4割目安
   expectedProfitAtRecommended: number;
   expectedMarginAtRecommended: number;
   isDeficitRisk: boolean;
@@ -309,7 +317,7 @@ export interface ReverseAppraisalResult {
 }
 
 /**
- * 想定売価・販路手数料・送料・目標粗利から、損益分岐点と推奨買取価格を逆算する。
+ * 想定売価・販路手数料・送料・作業コスト・目標粗利から、損益分岐点と推奨買取価格を逆算する。
  */
 export function calculateReverseAppraisal(
   input: ReverseAppraisalInput,
@@ -317,9 +325,11 @@ export function calculateReverseAppraisal(
   const expectedSalePrice = Math.max(0, Math.round(input.expectedSalePrice));
   const feeRatePercent = Math.min(100, Math.max(0, input.feeRatePercent));
   const estimatedShippingCost = Math.max(0, Math.round(input.estimatedShippingCost));
+  const estimatedLaborCost = Math.max(0, Math.round(input.estimatedLaborCost ?? 0));
 
   const feeAmount = Math.round(expectedSalePrice * (feeRatePercent / 100));
-  const rawBreakEven = expectedSalePrice - feeAmount - estimatedShippingCost;
+  const rawBreakEven =
+    expectedSalePrice - feeAmount - estimatedShippingCost - estimatedLaborCost;
   const breakEvenBuyPrice = Math.max(0, rawBreakEven);
 
   const clampedMarginPercent = Math.min(95, Math.max(0, input.targetMarginPercent));
@@ -330,8 +340,15 @@ export function calculateReverseAppraisal(
 
   const rawRecommended = rawBreakEven - desiredProfit;
   const recommendedBuyPrice = Math.max(0, rawRecommended);
+  const offerRangeHalfMin = Math.round(recommendedBuyPrice * 0.5);
   const offerRangeMin = Math.round(recommendedBuyPrice * 0.7);
   const offerRangeMax = recommendedBuyPrice;
+
+  const retail20Min = Math.round(expectedSalePrice * 0.2);
+  const retail50Max = Math.round(expectedSalePrice * 0.5);
+  const market60Price = Math.round(expectedSalePrice * 0.6);
+  const marketBuy30Min = Math.round(expectedSalePrice * 0.3);
+  const marketBuy40Max = Math.round(expectedSalePrice * 0.4);
 
   const expectedProfitAtRecommended = rawBreakEven - recommendedBuyPrice;
   const expectedMarginAtRecommended =
@@ -342,11 +359,18 @@ export function calculateReverseAppraisal(
     feeRatePercent,
     feeAmount,
     estimatedShippingCost,
+    estimatedLaborCost,
     desiredProfit,
     breakEvenBuyPrice,
     recommendedBuyPrice,
+    offerRangeHalfMin,
     offerRangeMin,
     offerRangeMax,
+    retail20Min,
+    retail50Max,
+    market60Price,
+    marketBuy30Min,
+    marketBuy40Max,
     expectedProfitAtRecommended,
     expectedMarginAtRecommended,
     isDeficitRisk: expectedSalePrice > 0 && rawBreakEven <= 0,
@@ -361,6 +385,7 @@ export interface FloorEstimateLine {
 }
 
 export interface FloorEstimateDestinationSummary {
+  buyerName: string;
   destination: string;
   subtotal: number;
   itemCount: number;
@@ -373,7 +398,7 @@ export interface FloorEstimateResult {
 }
 
 /**
- * 最低保証早見表から選択した品目と数量・kgの合計額および持ち込み先別小計を算出する。
+ * 最低保証早見表から選択した品目と数量（個・kg・g・台）の合計額および持ち込み先業者別小計を算出する。
  */
 export function calculateFloorEstimate(
   entries: Array<{ item: FloorPriceItem; quantity: number }>,
@@ -391,14 +416,15 @@ export function calculateFloorEstimate(
 
   for (const line of lines) {
     grandTotal += line.subtotal;
-    const destName = line.item.destination.trim() || '持ち込み先未設定';
-    const current = destMap.get(destName);
+    const buyer = line.item.buyerName.trim() || '持ち込み先未設定';
+    const current = destMap.get(buyer);
     if (current) {
       current.subtotal += line.subtotal;
       current.itemCount += 1;
     } else {
-      destMap.set(destName, {
-        destination: destName,
+      destMap.set(buyer, {
+        buyerName: buyer,
+        destination: buyer,
         subtotal: line.subtotal,
         itemCount: 1,
       });
@@ -416,6 +442,8 @@ export function calculateFloorEstimate(
   };
 }
 
+export const calculatePriceMasterEstimate = calculateFloorEstimate;
+
 /**
  * 逆算電卓の販路プリセットから、現場クイック入力用の初期予定出口を返す。
  */
@@ -423,16 +451,15 @@ export function mapAppraisalChannelToTargetChannel(
   channel: AppraisalChannelId,
 ): TargetChannel {
   switch (channel) {
-    case '自社EC・地域直販':
+    case '自社EC':
       return '自社EC・地域直販';
     case '古物市場':
       return '市場山売り';
-    case '業販':
-      return '業販';
-    case '浜屋・スクラップ':
+    case '業販・スクラップ':
       return '浜屋・スクラップ';
     case 'ヤフオク':
     case 'メルカリShops':
+    case 'Amazon':
     case '手動入力':
     default:
       return 'ネット単品';

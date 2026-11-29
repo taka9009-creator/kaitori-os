@@ -1,32 +1,43 @@
-import { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   Calculator,
   ClipboardList,
+  Clock,
+  Download,
   Edit3,
   Minus,
   Plus,
   Search,
   ShoppingBasket,
   Trash2,
+  Truck,
+  Upload,
   Zap,
 } from 'lucide-react';
 import { useAppData } from '../context/AppDataContext';
 import {
   APPRAISAL_CHANNEL_PRESETS,
-  FLOOR_PRICE_CATEGORIES,
+  PRICE_MASTER_CATEGORIES,
+  SHIPPING_SIZE_KEYS,
   type AppraisalChannelId,
-  type FloorPriceCategory,
-  type FloorPriceItem,
+  type PriceMasterItem,
   type QuickEntryDraft,
+  type ShippingSizeKey,
 } from '../types/domain';
 import {
   calculateFloorEstimate,
   calculateReverseAppraisal,
+  getShippingRateForSize,
   mapAppraisalChannelToTargetChannel,
 } from '../utils/calculations';
-import { formatYen, parseDecimalInput } from '../utils/format';
+import {
+  buildPriceMasterCsv,
+  downloadCsvFile,
+  parsePriceMasterCsv,
+} from '../utils/csvExport';
+import { formatYen, parseDecimalInput, parseMoneyInput, todayISO } from '../utils/format';
 import { ConfirmDialog } from '../components/common/ConfirmDialog';
 import { CurrencyInput } from '../components/common/CurrencyInput';
 import { EmptyState } from '../components/common/EmptyState';
@@ -39,7 +50,13 @@ interface AppraisalToolPageProps {
 type AppraisalSubTab = 'calculator' | 'floor-master';
 
 export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageProps) {
-  const { floorPrices, deleteFloorPrice } = useAppData();
+  const {
+    priceMasters,
+    settings,
+    savePriceMastersBulk,
+    deletePriceMaster,
+    notify,
+  } = useAppData();
 
   const [subTab, setSubTab] = useState<AppraisalSubTab>('calculator');
 
@@ -48,9 +65,18 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
   const [expectedSalePrice, setExpectedSalePrice] = useState(0);
   const [channelId, setChannelId] = useState<AppraisalChannelId>('ヤフオク');
   const [manualFeeRateText, setManualFeeRateText] = useState('10');
-  const [estimatedShippingCost, setEstimatedShippingCost] = useState(1000);
+
+  const [shippingPresetKey, setShippingPresetKey] = useState<'MANUAL' | ShippingSizeKey>('80サイズ');
+  const [estimatedShippingCost, setEstimatedShippingCost] = useState<number>(() =>
+    getShippingRateForSize('80サイズ', settings),
+  );
+
+  const [laborMode, setLaborMode] = useState<'hourly' | 'direct'>('hourly');
+  const [laborMinutesText, setLaborMinutesText] = useState('0');
+  const [directLaborCost, setDirectLaborCost] = useState(0);
+
   const [targetMode, setTargetMode] = useState<'rate' | 'amount'>('rate');
-  const [targetMarginPercent, setTargetMarginPercent] = useState(30);
+  const [targetMarginPercent, setTargetMarginPercent] = useState(40);
   const [targetProfitAmount, setTargetProfitAmount] = useState(3000);
 
   const selectedChannelPreset =
@@ -61,17 +87,25 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
       ? selectedChannelPreset.feeRate
       : Math.min(100, parseDecimalInput(manualFeeRateText, 1));
 
+  const parsedLaborMinutes = Math.min(600, parseMoneyInput(laborMinutesText));
+  const computedLaborCost =
+    laborMode === 'hourly'
+      ? Math.round((parsedLaborMinutes / 60) * Math.max(0, settings.hourlyWage))
+      : Math.max(0, directLaborCost);
+
   const reverseResult = useMemo(
     () =>
       calculateReverseAppraisal({
         expectedSalePrice,
         feeRatePercent: effectiveFeeRate,
         estimatedShippingCost,
+        estimatedLaborCost: computedLaborCost,
         targetMode,
         targetMarginPercent,
         targetProfitAmount,
       }),
     [
+      computedLaborCost,
       effectiveFeeRate,
       estimatedShippingCost,
       expectedSalePrice,
@@ -80,6 +114,13 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
       targetProfitAmount,
     ],
   );
+
+  const handleShippingPresetChange = (value: 'MANUAL' | ShippingSizeKey) => {
+    setShippingPresetKey(value);
+    if (value !== 'MANUAL') {
+      setEstimatedShippingCost(getShippingRateForSize(value, settings));
+    }
+  };
 
   const handleTransferFromCalculator = (buyPrice: number, label: string) => {
     const lineName = itemMemo.trim() || `査定品（想定売価 ${formatYen(expectedSalePrice)}）`;
@@ -91,53 +132,72 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
       totalBuyPrice: buyPrice,
       itemsMemoText: lineName,
       defaultTargetChannel: mapAppraisalChannelToTargetChannel(channelId),
-      complianceMemo: `[逆算電卓:${label}] 想定売価 ${formatYen(expectedSalePrice)} / ${channelText} / 送料 ${formatYen(estimatedShippingCost)}`,
+      complianceMemo: `[逆算電卓:${label}] 想定売価 ${formatYen(expectedSalePrice)} / ${channelText} / 送料 ${formatYen(estimatedShippingCost)} / 作業費 ${formatYen(computedLaborCost)}`,
       sourceLabel: `逆算電卓（${label}：${formatYen(buyPrice)}）`,
     });
   };
 
-  // --- サブタブ2：最低保証価格早見表マスタ＆簡易見積もりトレイ ---
+  // --- サブタブ2：最低保証（下限）価格早見表 ＆ 現場トレイ ---
   const [searchQuery, setSearchQuery] = useState('');
-  const [categoryFilter, setCategoryFilter] = useState<'ALL' | FloorPriceCategory>('ALL');
+  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [buyerFilter, setBuyerFilter] = useState<string>('ALL');
   const [trayQuantities, setTrayQuantities] = useState<Record<string, number>>({});
   const [trayTextOverrides, setTrayTextOverrides] = useState<Record<string, string>>({});
 
   const [floorModalOpen, setFloorModalOpen] = useState(false);
-  const [editingFloorItem, setEditingFloorItem] = useState<FloorPriceItem | null>(null);
-  const [deletingFloorItem, setDeletingFloorItem] = useState<FloorPriceItem | null>(null);
+  const [editingPriceItem, setEditingPriceItem] = useState<PriceMasterItem | null>(null);
+  const [deletingPriceItem, setDeletingPriceItem] = useState<PriceMasterItem | null>(null);
+  const csvImportInputRef = useRef<HTMLInputElement | null>(null);
+
+  const allCategories = useMemo(() => {
+    const set = new Set<string>(PRICE_MASTER_CATEGORIES);
+    for (const item of priceMasters) {
+      if (item.category.trim()) set.add(item.category.trim());
+    }
+    return Array.from(set);
+  }, [priceMasters]);
 
   const categoryCounts = useMemo(() => {
-    const counts: Record<string, number> = { ALL: floorPrices.length };
-    for (const cat of FLOOR_PRICE_CATEGORIES) counts[cat] = 0;
-    for (const item of floorPrices) {
+    const counts: Record<string, number> = { ALL: priceMasters.length };
+    for (const cat of allCategories) counts[cat] = 0;
+    for (const item of priceMasters) {
       counts[item.category] = (counts[item.category] ?? 0) + 1;
     }
     return counts;
-  }, [floorPrices]);
+  }, [allCategories, priceMasters]);
 
-  const filteredFloorItems = useMemo(() => {
+  const buyerOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of priceMasters) {
+      if (item.buyerName.trim()) set.add(item.buyerName.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ja'));
+  }, [priceMasters]);
+
+  const filteredPriceItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return floorPrices.filter((item) => {
+    return priceMasters.filter((item) => {
       if (categoryFilter !== 'ALL' && item.category !== categoryFilter) return false;
+      if (buyerFilter !== 'ALL' && item.buyerName !== buyerFilter) return false;
       if (!q) return true;
       return (
         item.name.toLowerCase().includes(q) ||
-        item.destination.toLowerCase().includes(q) ||
+        item.buyerName.toLowerCase().includes(q) ||
         item.category.toLowerCase().includes(q) ||
         item.conditionNote.toLowerCase().includes(q)
       );
     });
-  }, [categoryFilter, floorPrices, searchQuery]);
+  }, [buyerFilter, categoryFilter, priceMasters, searchQuery]);
 
-  const floorPriceMap = useMemo(
-    () => new Map(floorPrices.map((fp) => [fp.id, fp])),
-    [floorPrices],
+  const priceMasterMap = useMemo(
+    () => new Map(priceMasters.map((pm) => [pm.id, pm])),
+    [priceMasters],
   );
 
   const visibleTrayRows = useMemo(() => {
-    const rows: Array<{ item: FloorPriceItem; quantity: number; subtotal: number }> = [];
+    const rows: Array<{ item: PriceMasterItem; quantity: number; subtotal: number }> = [];
     for (const [id, rawQty] of Object.entries(trayQuantities)) {
-      const item = floorPriceMap.get(id);
+      const item = priceMasterMap.get(id);
       const isEditingText = trayTextOverrides[id] !== undefined;
       if (item && (rawQty > 0 || isEditingText)) {
         const quantity = Math.max(0, rawQty);
@@ -149,7 +209,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
       }
     }
     return rows;
-  }, [floorPriceMap, trayQuantities, trayTextOverrides]);
+  }, [priceMasterMap, trayQuantities, trayTextOverrides]);
 
   const estimate = useMemo(
     () =>
@@ -159,11 +219,13 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
     [visibleTrayRows],
   );
 
-  const setItemQuantity = (item: FloorPriceItem, nextQty: number) => {
-    const rounded =
-      item.unitType === 'kg'
-        ? Math.max(0, Math.round(nextQty * 100) / 100)
-        : Math.max(0, Math.round(nextQty));
+  const isDecimalUnit = (unitType: PriceMasterItem['unitType']): boolean =>
+    unitType === 'kg' || unitType === 'g';
+
+  const setItemQuantity = (item: PriceMasterItem, nextQty: number) => {
+    const rounded = isDecimalUnit(item.unitType)
+      ? Math.max(0, Math.round(nextQty * 100) / 100)
+      : Math.max(0, Math.round(nextQty));
 
     setTrayQuantities((prev) => {
       if (rounded <= 0) {
@@ -180,18 +242,18 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
     });
   };
 
-  const handleStepItem = (item: FloorPriceItem, delta: number) => {
+  const handleStepItem = (item: PriceMasterItem, delta: number) => {
     const current = trayQuantities[item.id] ?? 0;
     setItemQuantity(item, current + delta);
   };
 
-  const handleQtyTextChange = (item: FloorPriceItem, raw: string) => {
+  const handleQtyTextChange = (item: PriceMasterItem, raw: string) => {
     setTrayTextOverrides((prev) => ({ ...prev, [item.id]: raw }));
-    const parsed = parseDecimalInput(raw, item.unitType === 'kg' ? 2 : 0);
+    const parsed = parseDecimalInput(raw, isDecimalUnit(item.unitType) ? 2 : 0);
     setTrayQuantities((prev) => ({ ...prev, [item.id]: parsed }));
   };
 
-  const handleQtyTextBlur = (item: FloorPriceItem) => {
+  const handleQtyTextBlur = (item: PriceMasterItem) => {
     const current = trayQuantities[item.id] ?? 0;
     setItemQuantity(item, current);
   };
@@ -205,17 +267,17 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
     if (estimate.lines.length === 0) return;
     const memoLines = estimate.lines.map(
       (line) =>
-        `${line.item.name} ${line.quantity}${line.item.unitType}（@${formatYen(line.item.unitPrice)}→${formatYen(line.subtotal)}）`,
+        `${line.item.name} ${line.quantity}${line.item.unitType}（@${formatYen(line.item.unitPrice)}→${formatYen(line.subtotal)} / ${line.item.buyerName}）`,
     );
-    const destSummary = estimate.byDestination
-      .map((d) => `${d.destination}:${formatYen(d.subtotal)}`)
+    const buyerSummary = estimate.byDestination
+      .map((d) => `${d.buyerName}:${formatYen(d.subtotal)}`)
       .join(' / ');
 
     onTransferToQuickEntry({
       totalBuyPrice: estimate.grandTotal,
       itemsMemoText: memoLines.join('\n'),
       defaultTargetChannel: '浜屋・スクラップ',
-      complianceMemo: `[最低保証積算] 合計 ${formatYen(estimate.grandTotal)}（${destSummary}）`,
+      complianceMemo: `[最低保証積算] 合計 ${formatYen(estimate.grandTotal)}（${buyerSummary}）`,
       sourceLabel: `最低保証見積トレイ（${estimate.lines.length}品目・合計 ${formatYen(estimate.grandTotal)}）`,
     });
   };
@@ -223,7 +285,8 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
   const handleSendTrayToCalculator = () => {
     if (estimate.grandTotal <= 0) return;
     setExpectedSalePrice(estimate.grandTotal);
-    setChannelId('浜屋・スクラップ');
+    setChannelId('業販・スクラップ');
+    setShippingPresetKey('大型家財・直接引取');
     setEstimatedShippingCost(0);
     setItemMemo(
       estimate.lines
@@ -234,9 +297,35 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
     setSubTab('calculator');
   };
 
+  const handleExportPriceCsv = () => {
+    const res = buildPriceMasterCsv(priceMasters);
+    if (res.rowCount === 0) {
+      notify('error', 'エクスポート対象の価格マスタがありません');
+      return;
+    }
+    downloadCsvFile(`price-master_${todayISO()}.csv`, res.csv);
+    notify('success', `最低保証価格表CSV（${res.rowCount}件）を出力しました`);
+  };
+
+  const handleImportPriceCsv = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const imported = parsePriceMasterCsv(text, priceMasters);
+      await savePriceMastersBulk(imported, 'merge');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : '価格表CSVの取り込みに失敗しました');
+    }
+  };
+
   const offerFillPercent =
     reverseResult.recommendedBuyPrice > 0
-      ? Math.min(100, Math.round((reverseResult.offerRangeMin / reverseResult.recommendedBuyPrice) * 100))
+      ? Math.min(
+          100,
+          Math.round((reverseResult.offerRangeHalfMin / reverseResult.recommendedBuyPrice) * 100),
+        )
       : 0;
 
   return (
@@ -252,22 +341,47 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
             査定ツール
           </h1>
           <p className="mt-0.5 text-xs text-slate-500 sm:text-sm">
-            売価・手数料からの逆算仕入上限チェックと、処分先別の最低保証ライン早見表
+            売価・手数料・送料・作業コストからの逆算上限チェックと、処分先別の最低保証価格早見表
           </p>
         </div>
 
         {subTab === 'floor-master' && (
-          <button
-            type="button"
-            onClick={() => {
-              setEditingFloorItem(null);
-              setFloorModalOpen(true);
-            }}
-            className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg bg-[#1E3A8A] px-4 py-2 text-sm font-semibold text-white hover:bg-[#172D6B]"
-          >
-            <Plus className="h-4 w-4" />
-            単価マスタを追加
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportPriceCsv}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-4 w-4 text-[#1E3A8A]" />
+              価格表CSV出力
+            </button>
+            <button
+              type="button"
+              onClick={() => csvImportInputRef.current?.click()}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Upload className="h-4 w-4 text-[#1E3A8A]" />
+              価格表CSV取込
+            </button>
+            <input
+              ref={csvImportInputRef}
+              type="file"
+              accept=".csv,text/csv"
+              onChange={(e) => void handleImportPriceCsv(e)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setEditingPriceItem(null);
+                setFloorModalOpen(true);
+              }}
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#172D6B] sm:text-sm"
+            >
+              <Plus className="h-4 w-4" />
+              マスタ項目を追加
+            </button>
+          </div>
         )}
       </div>
 
@@ -296,7 +410,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
           }`}
         >
           <ClipboardList className="h-4 w-4" />
-          最低保証価格早見表マスタ（{floorPrices.length}）
+          最低保証価格早見表 ＆ 現場トレイ（{priceMasters.length}）
           {estimate.lines.length > 0 && (
             <span
               className={`rounded-full px-1.5 py-0.5 text-[11px] font-bold tabular-nums ${
@@ -313,13 +427,13 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
 
       {/* サブタブ1：最大買取価格・逆算電卓 */}
       {subTab === 'calculator' && (
-        <div className="grid gap-5 lg:grid-cols-12">
-          {/* 左：入力パネル */}
-          <div className="space-y-4 lg:col-span-7">
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          {/* 左：入力エリア */}
+          <div className="min-w-0 space-y-4 lg:col-span-7">
             <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
               <div>
                 <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-                  査定対象 品名メモ（任意・クイック登録へ引き継ぎ可能）
+                  査定対象 品名メモ（任意・クイック入力へ引き継ぎ可能）
                 </label>
                 <input
                   type="text"
@@ -332,13 +446,14 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
 
               <div>
                 <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-                  想定売価（税込）
+                  想定販売価格（税込・円）
                 </label>
                 <CurrencyInput
                   value={expectedSalePrice}
                   onChange={setExpectedSalePrice}
+                  inputMode="numeric"
                   inputClassName="min-h-[48px] text-lg font-bold"
-                  aria-label="想定売価"
+                  aria-label="想定販売価格"
                 />
                 <div className="mt-2 flex flex-wrap gap-2">
                   {[1000, 5000, 10000, 30000].map((amt) => (
@@ -361,46 +476,36 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                 </div>
               </div>
 
-              <div>
-                <label className="mb-2 block text-xs font-semibold text-slate-700">
-                  予定販路・販売手数料率
-                </label>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                  {APPRAISAL_CHANNEL_PRESETS.map((preset) => {
-                    const active = channelId === preset.id;
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() => setChannelId(preset.id)}
-                        className={`min-h-[44px] rounded-lg border px-2.5 py-2 text-xs font-semibold transition-colors ${
-                          active
-                            ? 'border-[#1E3A8A] bg-[#1E3A8A] text-white'
-                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
+              {/* 予定販売先（プルダウンで手数料率を自動セット） */}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="appraisal-channel-select"
+                    className="mb-1.5 block text-xs font-semibold text-slate-700"
+                  >
+                    予定販売先（手数料率自動セット）
+                  </label>
+                  <select
+                    id="appraisal-channel-select"
+                    value={channelId}
+                    onChange={(e) => setChannelId(e.target.value as AppraisalChannelId)}
+                    className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900 focus:border-[#1E3A8A] focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]/15"
+                  >
+                    {APPRAISAL_CHANNEL_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
                         {preset.label}
-                        <span
-                          className={`ml-1 text-[11px] ${
-                            active ? 'text-blue-100' : 'text-slate-500'
-                          }`}
-                        >
-                          {preset.feeRate !== null ? `(${preset.feeRate}%)` : '(%)'}
-                        </span>
-                      </button>
-                    );
-                  })}
+                        {preset.feeRate !== null ? ` (${preset.feeRate}%)` : ' (%指定)'}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
-                {channelId === '手動入力' && (
-                  <div className="mt-3 flex items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
-                    <label
-                      htmlFor="manual-fee-rate"
-                      className="text-xs font-semibold text-slate-700 whitespace-nowrap"
-                    >
-                      手動手数料率：
-                    </label>
-                    <div className="relative w-32">
+                <div>
+                  <label className="mb-1.5 block text-xs font-semibold text-slate-700">
+                    適用販売手数料率（%）
+                  </label>
+                  {channelId === '手動入力' ? (
+                    <div className="relative">
                       <input
                         id="manual-fee-rate"
                         type="text"
@@ -412,51 +517,151 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                             String(Math.min(100, parseDecimalInput(manualFeeRateText, 1))),
                           )
                         }
-                        className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-3 pr-8 text-right text-sm font-bold text-slate-900 tabular-nums focus:border-[#1E3A8A] focus:outline-none"
+                        aria-label="手動手数料率"
+                        className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 pr-9 text-right text-sm font-bold text-slate-900 tabular-nums focus:border-[#1E3A8A] focus:outline-none"
                       />
                       <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-500">
                         %
                       </span>
                     </div>
-                    <span className="text-xs text-slate-500 tabular-nums">
-                      （控除額：{formatYen(reverseResult.feeAmount)}）
-                    </span>
-                  </div>
-                )}
+                  ) : (
+                    <div className="flex min-h-[44px] items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm">
+                      <span className="font-semibold text-slate-700">{channelId}</span>
+                      <span className="font-bold text-[#1E3A8A] tabular-nums">
+                        {effectiveFeeRate}%（{formatYen(reverseResult.feeAmount)}）
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
 
-              <div>
-                <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-                  想定送料・梱包・運搬費
-                </label>
-                <CurrencyInput
-                  value={estimatedShippingCost}
-                  onChange={setEstimatedShippingCost}
-                  aria-label="想定送料・運搬費"
-                />
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {[850, 1500, 3000].map((cost) => (
+              {/* 想定送料・運搬費（送料マスタプルダウン連携＋手入力） */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3.5 space-y-2.5">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                  <Truck className="h-4 w-4 text-[#1E3A8A]" />
+                  想定送料・運搬費
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="appraisal-shipping-preset"
+                      className="mb-1 block text-[11px] font-semibold text-slate-600"
+                    >
+                      送料マスタから選択
+                    </label>
+                    <select
+                      id="appraisal-shipping-preset"
+                      value={shippingPresetKey}
+                      onChange={(e) =>
+                        handleShippingPresetChange(e.target.value as 'MANUAL' | ShippingSizeKey)
+                      }
+                      className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 focus:border-[#1E3A8A] focus:outline-none sm:text-sm"
+                    >
+                      {SHIPPING_SIZE_KEYS.map((size) => (
+                        <option key={size} value={size}>
+                          {size}（{formatYen(getShippingRateForSize(size, settings))}）
+                        </option>
+                      ))}
+                      <option value="MANUAL">手入力する</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                      送料・運搬費（直接修正可）
+                    </label>
+                    <CurrencyInput
+                      value={estimatedShippingCost}
+                      onChange={(val) => {
+                        setEstimatedShippingCost(val);
+                        setShippingPresetKey('MANUAL');
+                      }}
+                      inputMode="numeric"
+                      aria-label="想定送料・運搬費"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 想定作業コスト（任意：出品・搬出の手間賃） */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                    <Clock className="h-4 w-4 text-[#1E3A8A]" />
+                    想定作業コスト（任意：出品・搬出の手間賃）
+                  </label>
+                  <div className="grid grid-cols-2 rounded-lg border border-slate-300 bg-white p-0.5 text-xs">
                     <button
-                      key={cost}
                       type="button"
-                      onClick={() => setEstimatedShippingCost(cost)}
-                      className={`min-h-[34px] rounded-lg border px-2.5 py-1 text-xs font-semibold tabular-nums ${
-                        estimatedShippingCost === cost
-                          ? 'border-[#1E3A8A] bg-blue-50 text-[#1E3A8A]'
-                          : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                      onClick={() => setLaborMode('hourly')}
+                      className={`min-h-[32px] whitespace-nowrap rounded-md px-2.5 font-semibold ${
+                        laborMode === 'hourly'
+                          ? 'bg-[#1E3A8A] text-white'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
-                      {formatYen(cost)}
+                      時給×分数
                     </button>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => setEstimatedShippingCost(0)}
-                    className="min-h-[34px] rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-500 hover:bg-slate-50"
-                  >
-                    0円（持込等）
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => setLaborMode('direct')}
+                      className={`min-h-[32px] whitespace-nowrap rounded-md px-2.5 font-semibold ${
+                        laborMode === 'direct'
+                          ? 'bg-[#1E3A8A] text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      直接入力
+                    </button>
+                  </div>
                 </div>
+
+                {laborMode === 'hourly' ? (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="relative w-32">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          value={laborMinutesText}
+                          onChange={(e) => setLaborMinutesText(e.target.value)}
+                          onBlur={() => setLaborMinutesText(String(parsedLaborMinutes))}
+                          aria-label="想定作業時間（分）"
+                          className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-3 pr-8 text-right text-sm font-bold text-slate-900 tabular-nums focus:border-[#1E3A8A] focus:outline-none"
+                        />
+                        <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-500">
+                          分
+                        </span>
+                      </div>
+                      <span className="text-xs text-slate-600 tabular-nums">
+                        × 設定時給 {formatYen(settings.hourlyWage)} ＝{' '}
+                        <strong className="text-slate-900">{formatYen(computedLaborCost)}</strong>
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[0, 15, 30, 60].map((mins) => (
+                        <button
+                          key={mins}
+                          type="button"
+                          onClick={() => setLaborMinutesText(String(mins))}
+                          className={`min-h-[32px] rounded-md border px-2.5 text-xs font-semibold tabular-nums ${
+                            parsedLaborMinutes === mins
+                              ? 'border-[#1E3A8A] bg-[#1E3A8A] text-white'
+                              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {mins === 0 ? '0分（計上なし）' : `${mins}分`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <CurrencyInput
+                    value={directLaborCost}
+                    onChange={setDirectLaborCost}
+                    inputMode="numeric"
+                    aria-label="想定作業コスト直接入力"
+                  />
+                )}
               </div>
 
               {/* 目標粗利 */}
@@ -484,7 +689,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                           : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
-                      目標利益額（円）
+                      目標粗利額（円）
                     </button>
                   </div>
                 </div>
@@ -492,7 +697,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                 {targetMode === 'rate' ? (
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between">
-                      <span className="text-xs text-slate-600">売価に対する目標粗利率</span>
+                      <span className="text-xs text-slate-600">売価に対する目標粗利率（20%〜70%）</span>
                       <span className="text-lg font-bold text-[#1E3A8A] tabular-nums">
                         {targetMarginPercent}%
                         <span className="ml-1.5 text-xs font-normal text-slate-500">
@@ -502,8 +707,8 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                     </div>
                     <input
                       type="range"
-                      min={0}
-                      max={80}
+                      min={20}
+                      max={70}
                       step={5}
                       value={targetMarginPercent}
                       onChange={(e) => setTargetMarginPercent(Number(e.target.value))}
@@ -511,7 +716,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                       className="h-2.5 w-full cursor-pointer accent-[#1E3A8A]"
                     />
                     <div className="flex flex-wrap gap-2">
-                      {[20, 30, 40, 50].map((pct) => (
+                      {[20, 30, 40, 50, 60, 70].map((pct) => (
                         <button
                           key={pct}
                           type="button"
@@ -532,7 +737,8 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                     <CurrencyInput
                       value={targetProfitAmount}
                       onChange={setTargetProfitAmount}
-                      aria-label="目標利益額"
+                      inputMode="numeric"
+                      aria-label="目標粗利額"
                     />
                     <div className="flex flex-wrap gap-2">
                       {[3000, 5000, 10000, 20000].map((amt) => (
@@ -556,8 +762,8 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
             </section>
           </div>
 
-          {/* 右：逆算出力・提示レンジ・引き継ぎパネル */}
-          <div className="lg:col-span-5">
+          {/* 右：リアルタイム計算結果パネル */}
+          <div className="min-w-0 lg:col-span-5">
             <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-5 lg:sticky lg:top-6">
               <h2 className="text-sm font-bold text-slate-900 sm:text-base">
                 査定算出結果（赤字防止ライン）
@@ -567,7 +773,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                 <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs font-semibold text-red-700">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>
-                    手数料と送料だけで想定売価を上回っています。無料引取でも赤字リスクがあります。
+                    手数料・送料・作業コストだけで想定売価を上回っています。無料引取でも赤字リスクがあります。
                   </span>
                 </div>
               )}
@@ -577,7 +783,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>
                     損益分岐点（{formatYen(reverseResult.breakEvenBuyPrice)}
-                    ）より目標利益が大きいため、目標達成には売価引き上げか無料引取が必要です。
+                    ）より目標粗利が大きいため、目標達成には売価引き上げかコスト圧縮が必要です。
                   </span>
                 </div>
               )}
@@ -585,8 +791,8 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
               {/* 推奨買取価格 */}
               <div className="rounded-xl border-2 border-[#1E3A8A]/25 bg-blue-50/40 p-4">
                 <div className="flex items-center justify-between text-xs font-semibold text-[#1E3A8A]">
-                  <span>目標利益を確保する「推奨買取価格」</span>
-                  <span className="rounded bg-white px-2 py-0.5 text-[11px] border border-blue-200 tabular-nums">
+                  <span>推奨買取価格（目標利益確保）</span>
+                  <span className="rounded border border-blue-200 bg-white px-2 py-0.5 text-[11px] tabular-nums">
                     粗利率 {reverseResult.expectedMarginAtRecommended.toFixed(1)}%
                   </span>
                 </div>
@@ -598,7 +804,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                 </div>
               </div>
 
-              {/* 損益分岐点 & お客様提示レンジ */}
+              {/* 損益分岐点 & 現場・電話提示用レンジ */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-1">
                 <div
                   className={`rounded-xl border p-3.5 ${
@@ -608,7 +814,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                   }`}
                 >
                   <div className="text-xs font-medium text-slate-600">
-                    損益分岐点（最大仕入上限額）
+                    損益分岐点（仕入上限額）
                   </div>
                   <div
                     className={`mt-1 text-xl font-bold tabular-nums ${
@@ -618,29 +824,45 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                     {formatYen(reverseResult.breakEvenBuyPrice)}
                   </div>
                   <div className="mt-0.5 text-[11px] text-slate-500">
-                    この金額を超えると赤字確定
+                    売価 − 手数料 − 送料 − 作業費（これを超えると赤字確定）
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+                <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
                   <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
-                    <span>お客様提示用レンジ（70%〜100%）</span>
-                    <span className="text-[11px] text-slate-500">交渉余地確保</span>
+                    <span>現場・電話提示用レンジ（50%〜100%）</span>
+                    <span className="text-[11px] text-slate-500">推奨価格基準</span>
                   </div>
-                  <div className="mt-1.5 flex items-baseline gap-1.5 text-lg font-bold text-slate-900 tabular-nums">
-                    <span>{formatYen(reverseResult.offerRangeMin)}</span>
+                  <div className="flex items-baseline gap-1.5 text-lg font-bold text-slate-900 tabular-nums">
+                    <span>{formatYen(reverseResult.offerRangeHalfMin)}</span>
                     <span className="text-sm font-normal text-slate-400">〜</span>
                     <span className="text-[#1E3A8A]">{formatYen(reverseResult.offerRangeMax)}</span>
                   </div>
-                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
                     <div
                       className="h-full rounded-full bg-[#1E3A8A] transition-all"
                       style={{ width: `${offerFillPercent}%` }}
                     />
                   </div>
-                  <div className="mt-1 flex justify-between text-[11px] text-slate-500">
-                    <span>初回提示（70%）</span>
+                  <div className="flex justify-between text-[11px] text-slate-500">
+                    <span>初回提示（50%）</span>
                     <span>上限撤退（100%）</span>
+                  </div>
+
+                  {/* サブ参考値（小さく表示） */}
+                  <div className="space-y-1 border-t border-slate-200 pt-2 text-[11px] text-slate-500 tabular-nums">
+                    <div className="flex justify-between gap-2">
+                      <span>中古販売相場の20%〜50%目安</span>
+                      <span className="font-medium text-slate-700">
+                        {formatYen(reverseResult.retail20Min)} 〜 {formatYen(reverseResult.retail50Max)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span>市場相場6割({formatYen(reverseResult.market60Price)})時の買取3〜4割目安</span>
+                      <span className="font-medium text-slate-700">
+                        {formatYen(reverseResult.marketBuy30Min)} 〜 {formatYen(reverseResult.marketBuy40Max)}
+                      </span>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -648,14 +870,14 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
               {/* 計算内訳 */}
               <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs">
                 <div className="flex justify-between text-slate-600">
-                  <span>想定売価</span>
+                  <span>想定販売価格（税込）</span>
                   <span className="font-semibold text-slate-900 tabular-nums">
                     {formatYen(reverseResult.expectedSalePrice)}
                   </span>
                 </div>
                 <div className="flex justify-between text-slate-600">
                   <span>
-                    販路手数料（{channelId} / {reverseResult.feeRatePercent}%）
+                    販売手数料（{channelId} / {reverseResult.feeRatePercent}%）
                   </span>
                   <span className="font-medium text-slate-800 tabular-nums">
                     −{formatYen(reverseResult.feeAmount)}
@@ -665,6 +887,12 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                   <span>想定送料・運搬費</span>
                   <span className="font-medium text-slate-800 tabular-nums">
                     −{formatYen(reverseResult.estimatedShippingCost)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>想定作業コスト</span>
+                  <span className="font-medium text-slate-800 tabular-nums">
+                    −{formatYen(reverseResult.estimatedLaborCost)}
                   </span>
                 </div>
               </div>
@@ -680,18 +908,18 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                   className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#1E3A8A] px-4 py-3 text-sm font-bold text-white transition-colors hover:bg-[#172D6B] disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <Zap className="h-4 w-4" />
-                  推奨買取価格（{formatYen(reverseResult.recommendedBuyPrice)}）で現場登録へ
+                  この金額を「現場クイック入力」へ引き継ぐ
                 </button>
 
                 <button
                   type="button"
                   onClick={() =>
-                    handleTransferFromCalculator(reverseResult.offerRangeMin, '初回提示70%')
+                    handleTransferFromCalculator(reverseResult.offerRangeHalfMin, '初回提示50%')
                   }
-                  disabled={reverseResult.offerRangeMin <= 0}
+                  disabled={reverseResult.offerRangeHalfMin <= 0}
                   className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  初回提示額70%（{formatYen(reverseResult.offerRangeMin)}）で現場登録へ
+                  初回提示額50%（{formatYen(reverseResult.offerRangeHalfMin)}）で現場入力へ引き継ぐ
                   <ArrowRight className="h-3.5 w-3.5" />
                 </button>
               </div>
@@ -700,24 +928,42 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
         </div>
       )}
 
-      {/* サブタブ2：最低保証（下限）価格早見表マスタ */}
+      {/* サブタブ2：最低保証（下限）価格早見表 ＆ 現場トレイ */}
       {subTab === 'floor-master' && (
         <div className="space-y-4">
-          {/* 検索・カテゴリ絞り込み */}
+          {/* 検索・カテゴリ別・持ち込み先別フィルタ */}
           <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="品名・持ち込み先・条件メモで検索（例：エアコン / 銅線 / 浜屋）..."
-                className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm focus:border-[#1E3A8A] focus:outline-none"
-              />
+            <div className="grid gap-3 sm:grid-cols-12">
+              <div className="relative sm:col-span-8">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="品名・条件メモ・持ち込み先でリアルタイム検索（例：エアコン / ピカ線 / K18 / 浜屋）..."
+                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm focus:border-[#1E3A8A] focus:outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-4">
+                <select
+                  value={buyerFilter}
+                  onChange={(e) => setBuyerFilter(e.target.value)}
+                  aria-label="持ち込み先業者フィルタ"
+                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 focus:border-[#1E3A8A] focus:outline-none sm:text-sm"
+                >
+                  <option value="ALL">すべての持ち込み先業者</option>
+                  {buyerOptions.map((buyer) => (
+                    <option key={buyer} value={buyer}>
+                      持ち込み先：{buyer}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-1.5">
-              {(['ALL', ...FLOOR_PRICE_CATEGORIES] as const).map((cat) => {
+              {(['ALL', ...allCategories] as const).map((cat) => {
                 const active = categoryFilter === cat;
                 return (
                   <button
@@ -737,15 +983,15 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
             </div>
           </div>
 
-          <div className="grid gap-5 lg:grid-cols-12">
-            {/* 簡易見積もりトレイ（モバイル先頭・PC右側スティッキー） */}
-            <div className="order-first lg:order-last lg:col-span-5">
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            {/* 最低保証・簡易見積もりトレイ（モバイル上部・PC右側スティッキー固定） */}
+            <div className="order-first min-w-0 lg:order-last lg:col-span-5">
               <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-5 lg:sticky lg:top-6">
                 <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-3">
                   <div className="flex items-center gap-2">
                     <ShoppingBasket className="h-4 w-4 text-[#1E3A8A]" />
                     <h2 className="text-sm font-bold text-slate-900 sm:text-base">
-                      簡易見積もりトレイ
+                      最低保証・簡易見積もりトレイ
                     </h2>
                   </div>
                   {visibleTrayRows.length > 0 && (
@@ -761,7 +1007,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
 
                 {visibleTrayRows.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-6 text-center text-xs text-slate-500">
-                    品目の「+ 見積に追加」をタップして数量やkgを入力すると、持ち込み先別の最低保証合計額を即合算します。
+                    早見表の各行「＋追加」をタップして数量（個・台・kg・g）を入力すると、最低保証合計額（最悪これだけは回収できる安全ライン）を即合算します。
                   </div>
                 ) : (
                   <>
@@ -771,11 +1017,12 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                           trayTextOverrides[item.id] !== undefined
                             ? trayTextOverrides[item.id]
                             : String(quantity);
+                        const decimalMode = isDecimalUnit(item.unitType);
 
                         return (
                           <div
                             key={item.id}
-                            className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2"
+                            className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3"
                           >
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0">
@@ -783,7 +1030,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                                   {item.name}
                                 </div>
                                 <div className="text-[11px] text-slate-500 tabular-nums">
-                                  {item.destination} ・ {formatYen(item.unitPrice)}/{item.unitType}
+                                  {item.buyerName} ・ {formatYen(item.unitPrice)}/{item.unitType}
                                 </div>
                               </div>
                               <button
@@ -806,10 +1053,10 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                                 >
                                   <Minus className="h-3.5 w-3.5" />
                                 </button>
-                                <div className="relative w-20">
+                                <div className="relative w-22">
                                   <input
                                     type="text"
-                                    inputMode="decimal"
+                                    inputMode={decimalMode ? 'decimal' : 'numeric'}
                                     value={inputValue}
                                     onChange={(e) => handleQtyTextChange(item, e.target.value)}
                                     onBlur={() => handleQtyTextBlur(item)}
@@ -828,18 +1075,20 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                                 >
                                   <Plus className="h-3.5 w-3.5" />
                                 </button>
-                                {item.unitType === 'kg' && (
+                                {(item.unitType === 'kg' || item.unitType === 'g') && (
                                   <button
                                     type="button"
-                                    onClick={() => handleStepItem(item, 5)}
+                                    onClick={() =>
+                                      handleStepItem(item, item.unitType === 'kg' ? 5 : 10)
+                                    }
                                     className="h-8 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
                                   >
-                                    +5kg
+                                    +{item.unitType === 'kg' ? '5kg' : '10g'}
                                   </button>
                                 )}
                               </div>
 
-                              <div className="text-sm font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                              <div className="whitespace-nowrap text-sm font-bold text-slate-900 tabular-nums">
                                 {formatYen(subtotal)}
                               </div>
                             </div>
@@ -851,16 +1100,16 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                     {/* 持ち込み先別内訳 */}
                     {estimate.byDestination.length > 0 && (
                       <div className="space-y-1 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
-                        <div className="font-semibold text-slate-700">持ち込み先別 内訳</div>
+                        <div className="font-semibold text-slate-700">持ち込み先業者別 内訳</div>
                         {estimate.byDestination.map((dest) => (
                           <div
-                            key={dest.destination}
+                            key={dest.buyerName}
                             className="flex items-center justify-between text-slate-600"
                           >
                             <span>
-                              {dest.destination}（{dest.itemCount}品目）
+                              {dest.buyerName}（{dest.itemCount}品目）
                             </span>
-                            <span className="font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                            <span className="whitespace-nowrap font-semibold text-slate-900 tabular-nums">
                               {formatYen(dest.subtotal)}
                             </span>
                           </div>
@@ -871,9 +1120,9 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                     {/* 合計 */}
                     <div className="rounded-xl border-2 border-[#1E3A8A]/25 bg-blue-50/40 p-4">
                       <div className="text-xs font-semibold text-[#1E3A8A]">
-                        スクラップ・業販 最低保証合計額
+                        最低保証合計額（最悪これだけは回収できる安全ライン）
                       </div>
-                      <div className="mt-1 text-3xl font-bold text-[#1E3A8A] tabular-nums whitespace-nowrap">
+                      <div className="mt-1 whitespace-nowrap text-3xl font-bold text-[#1E3A8A] tabular-nums">
                         {formatYen(estimate.grandTotal)}
                       </div>
                     </div>
@@ -881,22 +1130,22 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                     <div className="space-y-2">
                       <button
                         type="button"
-                        onClick={handleTransferFromTray}
-                        disabled={estimate.lines.length === 0}
-                        className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#1E3A8A] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#172D6B] disabled:cursor-not-allowed disabled:opacity-45"
+                        onClick={handleSendTrayToCalculator}
+                        disabled={estimate.grandTotal <= 0}
+                        className="flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl bg-[#1E3A8A] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#172D6B] disabled:cursor-not-allowed disabled:opacity-45 sm:text-sm"
                       >
-                        <Zap className="h-4 w-4" />
-                        この合計額で現場クイック入力へ
+                        <Calculator className="h-4 w-4" />
+                        合計額を逆算電卓へ反映
                       </button>
 
                       <button
                         type="button"
-                        onClick={handleSendTrayToCalculator}
-                        disabled={estimate.grandTotal <= 0}
-                        className="flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45"
+                        onClick={handleTransferFromTray}
+                        disabled={estimate.lines.length === 0}
+                        className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45 sm:text-sm"
                       >
-                        <Calculator className="h-3.5 w-3.5" />
-                        逆算電卓の想定売価へ送る
+                        <Zap className="h-4 w-4 text-[#1E3A8A]" />
+                        「現場クイック入力」の商品メモへ転記
                       </button>
                     </div>
                   </>
@@ -905,15 +1154,15 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
             </div>
 
             {/* マスタ品目一覧 */}
-            <div className="lg:col-span-7">
-              {filteredFloorItems.length === 0 ? (
+            <div className="min-w-0 lg:col-span-7">
+              {filteredPriceItems.length === 0 ? (
                 <EmptyState
                   title="該当する最低保証単価マスタがありません"
-                  description="検索キーワードやカテゴリを変更するか、「単価マスタを追加」から新規登録してください。"
+                  description="検索キーワード・カテゴリ・持ち込み先を変更するか、「マスタ項目を追加」から新規登録してください。"
                 />
               ) : (
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {filteredFloorItems.map((item) => {
+                  {filteredPriceItems.map((item) => {
                     const selectedQty = trayQuantities[item.id] ?? 0;
                     const isSelected = selectedQty > 0;
                     return (
@@ -929,7 +1178,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                               {item.category}
                             </span>
                             <span className="rounded border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-[#1E3A8A]">
-                              {item.destination}
+                              {item.buyerName}
                             </span>
                           </div>
 
@@ -946,8 +1195,8 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
 
                         <div className="mt-3 space-y-2.5 border-t border-slate-100 pt-3">
                           <div className="flex items-baseline justify-between">
-                            <span className="text-[11px] text-slate-500">最低保証単価</span>
-                            <span className="text-lg font-bold text-[#1E3A8A] tabular-nums whitespace-nowrap">
+                            <span className="text-[11px] text-slate-500">最低保証単価（税込）</span>
+                            <span className="whitespace-nowrap text-lg font-bold text-[#1E3A8A] tabular-nums">
                               {formatYen(item.unitPrice)}
                               <span className="text-xs font-semibold text-slate-500">
                                 /{item.unitType}
@@ -963,20 +1212,24 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                               }
                               className={`inline-flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-lg px-3 text-xs font-semibold transition-colors ${
                                 isSelected
-                                  ? 'bg-blue-50 border border-[#1E3A8A] text-[#1E3A8A] hover:bg-blue-100'
+                                  ? 'border border-[#1E3A8A] bg-blue-50 text-[#1E3A8A] hover:bg-blue-100'
                                   : 'bg-[#1E3A8A] text-white hover:bg-[#172D6B]'
                               }`}
                             >
-                              <Plus className="h-3.5 w-3.5" />
-                              {isSelected
-                                ? `追加済み（${selectedQty}${item.unitType}）`
-                                : '見積に追加'}
+                              {isSelected ? (
+                                <>
+                                  <Plus className="h-3.5 w-3.5" />
+                                  {`追加済み（${selectedQty}${item.unitType}）`}
+                                </>
+                              ) : (
+                                '＋追加'
+                              )}
                             </button>
 
                             <button
                               type="button"
                               onClick={() => {
-                                setEditingFloorItem(item);
+                                setEditingPriceItem(item);
                                 setFloorModalOpen(true);
                               }}
                               className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 hover:bg-slate-50"
@@ -986,7 +1239,7 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
                             </button>
                             <button
                               type="button"
-                              onClick={() => setDeletingFloorItem(item)}
+                              onClick={() => setDeletingPriceItem(item)}
                               className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border border-slate-300 bg-white text-red-600 hover:bg-red-50"
                               aria-label={`${item.name}を削除`}
                             >
@@ -1008,21 +1261,21 @@ export function AppraisalToolPage({ onTransferToQuickEntry }: AppraisalToolPageP
         isOpen={floorModalOpen}
         onClose={() => {
           setFloorModalOpen(false);
-          setEditingFloorItem(null);
+          setEditingPriceItem(null);
         }}
-        editingItem={editingFloorItem}
+        editingItem={editingPriceItem}
       />
 
       <ConfirmDialog
-        isOpen={Boolean(deletingFloorItem)}
-        onClose={() => setDeletingFloorItem(null)}
+        isOpen={Boolean(deletingPriceItem)}
+        onClose={() => setDeletingPriceItem(null)}
         onConfirm={async () => {
-          if (!deletingFloorItem) return;
-          setItemQuantity(deletingFloorItem, 0);
-          await deleteFloorPrice(deletingFloorItem.id);
+          if (!deletingPriceItem) return;
+          setItemQuantity(deletingPriceItem, 0);
+          await deletePriceMaster(deletingPriceItem.id);
         }}
-        title="最低保証単価マスタを削除しますか？"
-        description={`「${deletingFloorItem?.name ?? ''}」を早見表マスタから削除します。`}
+        title="最低保証価格マスタを削除しますか？"
+        description={`「${deletingPriceItem?.name ?? ''}」を早見表マスタから削除します。`}
         confirmLabel="削除する"
       />
     </div>
