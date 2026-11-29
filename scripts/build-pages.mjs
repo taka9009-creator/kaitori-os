@@ -31,13 +31,44 @@ out = out.replace(jsMatch[0], () => `<script type="module">\n${js}\n</script>`);
 
 const standalonePath = path.join(projectDir, 'standalone.html');
 const docsDir = path.join(projectDir, 'docs');
+const publicDir = path.join(projectDir, 'public');
 const docsHtmlPath = path.join(docsDir, 'index.html');
 const nojekyllPath = path.join(docsDir, '.nojekyll');
 
-fs.writeFileSync(standalonePath, out, 'utf8');
 fs.mkdirSync(docsDir, { recursive: true });
 fs.writeFileSync(docsHtmlPath, out, 'utf8');
 fs.writeFileSync(nojekyllPath, '', 'utf8');
 
+const staticAssetFiles = [
+  'favicon-32x32.png',
+  'icon-192.png',
+  'icon-512.png',
+  'apple-touch-icon.png',
+  'manifest.webmanifest',
+];
+
+for (const fileName of staticAssetFiles) {
+  const srcFile = path.join(publicDir, fileName);
+  if (fs.existsSync(srcFile)) {
+    fs.copyFileSync(srcFile, path.join(docsDir, fileName));
+  }
+}
+
+let standaloneOut = out;
+for (const iconFile of ['favicon-32x32.png', 'icon-192.png', 'apple-touch-icon.png']) {
+  const iconPath = path.join(publicDir, iconFile);
+  if (fs.existsSync(iconPath)) {
+    const dataUri = `data:image/png;base64,${fs.readFileSync(iconPath).toString('base64')}`;
+    standaloneOut = standaloneOut.replaceAll(`./${iconFile}`, () => dataUri);
+  }
+}
+standaloneOut = standaloneOut.replace(
+  /\s*<link[^>]*rel="manifest"[^>]*href="\.\/manifest\.webmanifest"[^>]*>\s*/i,
+  '\n    ',
+);
+fs.writeFileSync(standalonePath, standaloneOut, 'utf8');
+
 const byteSize = Buffer.byteLength(out, 'utf8');
-console.log(`Generated standalone.html, docs/index.html (${byteSize} bytes), and docs/.nojekyll`);
+console.log(
+  `Generated standalone.html, docs/index.html (${byteSize} bytes), docs/.nojekyll, and copied ${staticAssetFiles.length} icon/manifest assets`,
+);

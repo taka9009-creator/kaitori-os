@@ -14,6 +14,7 @@ import {
 import { useAppData } from '../../context/AppDataContext';
 import type { AppTab } from '../../types/domain';
 import { calculateStagnation } from '../../utils/calculations';
+import appIconUrl from '../../assets/app-icon.png?inline';
 
 interface AppShellProps {
   activeTab: AppTab;
@@ -51,9 +52,13 @@ export function AppShell({ activeTab, onSelectTab, children }: AppShellProps) {
       {/* PC用 左固定サイドバー */}
       <aside className="hidden md:fixed md:inset-y-0 md:left-0 md:z-30 md:flex md:w-60 md:flex-col md:border-r md:border-slate-200 md:bg-white">
         <div className="flex h-16 items-center gap-2.5 border-b border-slate-200 px-5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#1E3A8A] text-white font-bold text-sm">
-            買
-          </div>
+          <img
+            src={appIconUrl}
+            alt="出張買取OS"
+            width={36}
+            height={36}
+            className="h-9 w-9 shrink-0 rounded-lg border border-slate-200/80 object-cover shadow-xs"
+          />
           <div className="min-w-0">
             <div className="truncate text-sm font-bold tracking-tight text-slate-900">
               出張買取OS
@@ -111,9 +116,13 @@ export function AppShell({ activeTab, onSelectTab, children }: AppShellProps) {
       {/* スマホ用 上部ヘッダー */}
       <header className="sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-200 bg-white px-4 md:hidden">
         <div className="flex items-center gap-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#1E3A8A] text-xs font-bold text-white">
-            買
-          </div>
+          <img
+            src={appIconUrl}
+            alt="出張買取OS"
+            width={32}
+            height={32}
+            className="h-8 w-8 shrink-0 rounded-lg border border-slate-200/80 object-cover shadow-xs"
+          />
           <span className="text-sm font-bold text-slate-900">出張買取OS</span>
         </div>
         <button
